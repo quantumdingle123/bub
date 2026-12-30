@@ -7,6 +7,21 @@ local http = game:GetService("HttpService")
 local lp = plrs.LocalPlayer or plrs.PlayerAdded:Wait()
 local pgui = lp:WaitForChild("PlayerGui")
 
+local questEv = rs:WaitForChild("QuestEvent")
+local guideRem = rs:FindFirstChild("QuestGuideRemote")
+local combatAct = rs:FindFirstChild("CombatAction")
+local combatFx = rs:FindFirstChild("CombatFx")
+local okNotice, notice = pcall(require, rs:WaitForChild("Modules"):WaitForChild("Utility"):WaitForChild("NoticeModule"))
+local okSlots, skillSlots = pcall(function()
+    return require(rs:WaitForChild("Modules"):WaitForChild("Shared"):WaitForChild("SkillSlots"))
+end)
+local okAtlas, floorAtlas = pcall(function()
+    return require(rs:WaitForChild("Modules"):WaitForChild("Shared"):WaitForChild("FloorAtlas"))
+end)
+local okBossFx, bossFx = pcall(function()
+    return require(rs:WaitForChild("Modules"):WaitForChild("Shared"):WaitForChild("BossFX"))
+end)
+
 local okEnv, envRes = pcall(function()
     return type(getgenv) == "function" and getgenv() or nil
 end)
@@ -117,34 +132,6 @@ local function elevate()
         lib.Utils:ElevateIdentity(7)
     end
 end
-
-local function findNode(...)
-    local cur = rs
-    for i = 1, select("#", ...) do
-        local name = select(i, ...)
-        cur = cur and cur:FindFirstChild(name)
-    end
-    return cur
-end
-
-local function reqMod(...)
-    local mod = findNode(...)
-    if not mod or not mod:IsA("ModuleScript") then return false, nil end
-    local ok, res = pcall(require, mod)
-    elevate()
-    if not ok then return false, nil end
-    return true, res
-end
-
-local questEv = rs:FindFirstChild("QuestEvent") or rs:WaitForChild("QuestEvent", 15)
-local guideRem = rs:FindFirstChild("QuestGuideRemote")
-local combatAct = rs:FindFirstChild("CombatAction")
-local combatFx = rs:FindFirstChild("CombatFx")
-
-local okNotice, notice = reqMod("Modules", "Utility", "NoticeModule")
-local okSlots, skillSlots = reqMod("Modules", "Shared", "SkillSlots")
-local okAtlas, floorAtlas = reqMod("Modules", "Shared", "FloorAtlas")
-local okBossFx, bossFx = reqMod("Modules", "Shared", "BossFX")
 
 local uiState = {
     themeName = "Sapphire",
@@ -372,13 +359,15 @@ local ui = {
 
 local function say(txt, ok)
     if win and type(win.Notify) == "function" then
-        elevate()
-        pcall(function()
-            win:Notify({
-                Title = "Auto Quest",
-                Content = tostring(txt),
-                Duration = 2.5,
-            })
+        task.spawn(function()
+            elevate()
+            pcall(function()
+                win:Notify({
+                    Title = "Auto Quest",
+                    Content = tostring(txt),
+                    Duration = 2.5,
+                })
+            end)
         end)
         return
     end
