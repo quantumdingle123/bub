@@ -707,17 +707,18 @@ local function getQuestFindPos()
     return nil
 end
 
+local surfaceRayParams = RaycastParams.new()
+surfaceRayParams.FilterType = Enum.RaycastFilterType.Exclude
+
 local function getSurfaceY(x, z, fallbackY)
-    local params = RaycastParams.new()
-    params.FilterType = Enum.RaycastFilterType.Exclude
     local ignore = {}
-    if lp.Character then table.insert(ignore, lp.Character) end
+    if lp.Character then ignore[1] = lp.Character end
     local mobs = workspace:FindFirstChild("Mobs")
-    if mobs then table.insert(ignore, mobs) end
-    params.FilterDescendantsInstances = ignore
+    if mobs then ignore[#ignore + 1] = mobs end
+    surfaceRayParams.FilterDescendantsInstances = ignore
 
     local topY = math.max((fallbackY or 250) + 150, 500)
-    local res = workspace:Raycast(Vector3.new(x, topY, z), Vector3.new(0, -1000, 0), params)
+    local res = workspace:Raycast(Vector3.new(x, topY, z), Vector3.new(0, -1000, 0), surfaceRayParams)
     if res and res.Position then
         return res.Position.Y
     end
@@ -727,9 +728,17 @@ end
 local function resolveNavGoal(tgt, myPos)
     local p = tgt.pos
     if tgt.needsGroundY and not st.doorEntered then
-        local horizDist = Vector2.new(p.X - myPos.X, p.Z - myPos.Z).Magnitude
-        local y = (horizDist <= 180) and (getSurfaceY(p.X, p.Z, myPos.Y) + 4) or math.max(myPos.Y, p.Y, 255)
-        return Vector3.new(p.X, y, p.Z)
+        if tgt._resolvedGoal then
+            return tgt._resolvedGoal
+        end
+        local dx = p.X - myPos.X
+        local dz = p.Z - myPos.Z
+        if (dx * dx + dz * dz) <= 32400 then
+            local y = getSurfaceY(p.X, p.Z, myPos.Y) + 4
+            tgt._resolvedGoal = Vector3.new(p.X, y, p.Z)
+            return tgt._resolvedGoal
+        end
+        return Vector3.new(p.X, math.max(myPos.Y, p.Y, 255), p.Z)
     end
     return p + Vector3.new(0, 3, 0)
 end
@@ -908,9 +917,15 @@ local function pickMob(myPos, wantName)
         if matched then
             local d = (pos - myPos).Magnitude
             local crowd = 0
+            local px, py, pz = pos.X, pos.Y, pos.Z
             for om, opos in pairs(alivePositions) do
-                if om ~= m and (opos - pos).Magnitude <= 20 then
-                    crowd += 1
+                if om ~= m then
+                    local dx = opos.X - px
+                    local dy = opos.Y - py
+                    local dz = opos.Z - pz
+                    if (dx * dx + dy * dy + dz * dz) <= 400 then
+                        crowd += 1
+                    end
                 end
             end
             local score = d + crowd * 25
@@ -925,11 +940,22 @@ local function pickMob(myPos, wantName)
     return exactBest or fuzzyBest
 end
 
+local doorCache = {}
 local function findDoorPrompt(refPos, keyword, maxDist)
     local inter = workspace:FindFirstChild("Interactions")
     if not inter or not refPos then return nil, nil end
-    local bestPrompt, bestPos, bestDist = nil, nil, maxDist or 60
     local kw = keyword:lower()
+    local limit = maxDist or 60
+    local now = os.clock()
+    local c = doorCache[kw]
+    if c and (now - c.t) < 0.25 and c.refPos and (c.refPos - refPos).Magnitude < 15 then
+        if c.prompt and c.prompt.Parent and c.prompt.Enabled and c.pos and (c.pos - refPos).Magnitude < limit then
+            return c.prompt, c.pos
+        elseif not c.prompt then
+            return nil, nil
+        end
+    end
+    local bestPrompt, bestPos, bestDist = nil, nil, limit
     for _, item in ipairs(inter:GetChildren()) do
         for _, d in ipairs(item:GetDescendants()) do
             if d:IsA("ProximityPrompt") and d.Enabled then
@@ -949,6 +975,7 @@ local function findDoorPrompt(refPos, keyword, maxDist)
             end
         end
     end
+    doorCache[kw] = { t = now, refPos = refPos, prompt = bestPrompt, pos = bestPos }
     return bestPrompt, bestPos
 end
 
@@ -1293,7 +1320,7 @@ local function resetQ()
     table.clear(q.steps)
     q.giverPos = nil
     st.lastStepTask = nil
-    st.travelTargetId = nil
+    st.travelTargetId = nil; st.cachedGiverPos = nil; st.lastGiverScan = 0
     st.doorEntered = false
     st.lastEnteredDoorPos = nil
     st.doorAttempts = 0
@@ -1407,8 +1434,11 @@ local function clickBtn(btn)
     end
 end
 
+local lastDlgScan = 0
 local function acceptDlg(now)
     if now - st.lastAccept < 0.55 then return end
+    if now - lastDlgScan < 0.18 then return end
+    lastDlgScan = now
     local root = pgui:FindFirstChild("QuestUI_Root")
     local dlg = root and root:FindFirstChild("Dialogue")
     if dlg and dlg.Visible then
@@ -1540,11 +1570,27 @@ local function fillStam()
     if stam and maxS and stam.Value < maxS.Value then stam.Value = maxS.Value end
 end
 
+local noclipCache = { char = nil, parts = {}, lastScan = 0 }
 local function setNoclip(char, on)
     if not char then return end
     if on and not cfg.noclip then return end
-    for _, p in char:GetDescendants() do
-        if p:IsA("BasePart") then p.CanCollide = not on end
+    local now = os.clock()
+    if noclipCache.char ~= char or (not on) or (now - noclipCache.lastScan) >= 1.0 then
+        noclipCache.char = char
+        noclipCache.lastScan = now
+        local list = noclipCache.parts
+        table.clear(list)
+        for _, p in ipairs(char:GetDescendants()) do
+            if p:IsA("BasePart") then
+                list[#list + 1] = p
+            end
+        end
+    end
+    local targetCollide = not on
+    for _, p in ipairs(noclipCache.parts) do
+        if p.Parent and p.CanCollide ~= targetCollide then
+            p.CanCollide = targetCollide
+        end
     end
 end
 
@@ -1744,7 +1790,7 @@ local function tryCastSkill(iFn, c, now)
     local sk = _G.SBOSkillKit
     if sk and sk.casting and sk.casting() then return false end
 
-    local _, hasMode = getEquippedSkills()
+    local sw, hasMode = getEquippedSkills()
     if cfg.useMode and hasMode and combatAct then
         if lp:GetAttribute("ExtraSkill") == nil and lp:GetAttribute("ExtraSkillAvailable") ~= nil then
             local readyAt = tonumber(lp:GetAttribute("ExtraSkillReadyAt")) or 0
@@ -1757,7 +1803,6 @@ local function tryCastSkill(iFn, c, now)
     end
 
     if sk and type(sk.press) == "function" then
-        local sw = getEquippedSkills()
         local shared = (type(sk.sharedLeft) == "function") and sk.sharedLeft() or 0
         if type(sk.followLive) == "function" then
             for _, name in ipairs(sw) do
@@ -1815,7 +1860,7 @@ local function talk(gid, now, cd, turningIn)
         st.talkTries[gid] = (st.talkTries[gid] or 0) + 1
         if not cfg.questId and st.talkTries[gid] > 3 then
             st.skipped[gid] = true
-            st.travelTargetId = nil
+            st.travelTargetId = nil; st.cachedGiverPos = nil; st.lastGiverScan = 0
             return
         end
     end
@@ -1959,9 +2004,15 @@ local function farmPickMob(myPos)
             local d = (pos - myPos).Magnitude
             local crowd = 0
             if cfg.farmMode ~= "boss" then
+                local px, py, pz = pos.X, pos.Y, pos.Z
                 for om, opos in pairs(alivePositions) do
-                    if om ~= m and (opos - pos).Magnitude <= 20 then
-                        crowd += 1
+                    if om ~= m then
+                        local dx = opos.X - px
+                        local dy = opos.Y - py
+                        local dz = opos.Z - pz
+                        if (dx * dx + dy * dy + dz * dz) <= 400 then
+                            crowd += 1
+                        end
                     end
                 end
             end
@@ -2286,7 +2337,8 @@ local function bindFarmRuntime()
             farm.inRangeAt = 0
         end
 
-        if not farm.mob then
+        if not farm.mob and (now - (farm.lastMobScan or 0)) >= 0.15 then
+            farm.lastMobScan = now
             farm.mob = farmPickMob(myRp.Position)
             if farm.mob then
                 farm.mobHeight, farm.mobFootOffset = measureMob(farm.mob)
@@ -2312,9 +2364,9 @@ local function bindFarmRuntime()
                 farmAskNearestMob(targets[1], now)
             end
 
-            local cands = farmGatherSearchCandidates(myRp.Position, now)
             local nav = farm.nav
             if not nav.target then
+                local cands = farmGatherSearchCandidates(myRp.Position, now)
                 if #cands == 0 then return end
                 nav.target = cands[1]
                 nav.mode = "TRAVEL"
@@ -2428,7 +2480,7 @@ local function stopAutoQuest(silent)
     end
     st.mob = nil
     st.doorBusy = false
-    st.travelTargetId = nil
+    st.travelTargetId = nil; st.cachedGiverPos = nil; st.lastGiverScan = 0
     updateStatusLabel()
     if wasAlive and not silent then
         say("Stopped", false)
@@ -2451,7 +2503,7 @@ local function startAutoQuest()
 
     st.alive = true
     st.allSkippedNotified = false
-    st.travelTargetId = nil
+    st.travelTargetId = nil; st.cachedGiverPos = nil; st.lastGiverScan = 0
     st.doorBusy = false
     syncSkippedFromBlacklist(true)
 
@@ -2602,7 +2654,13 @@ local function startAutoQuest()
         local hasActive = q.active or activeId ~= nil
 
         if not hasActive then
-            local gPos, gid = pickGiver(myRp.Position, cfg.questId)
+            local gPos, gid = st.cachedGiverPos, st.cachedGiverId
+            if not gPos or st.cachedGiverWant ~= cfg.questId or (now - (st.lastGiverScan or 0)) >= 0.4 then
+                st.lastGiverScan = now
+                st.cachedGiverWant = cfg.questId
+                gPos, gid = pickGiver(myRp.Position, cfg.questId)
+                st.cachedGiverPos, st.cachedGiverId = gPos, gid
+            end
             if not gPos then
                 if not st.cachingGivers and not st.allSkippedNotified then
                     st.allSkippedNotified = true
@@ -2632,7 +2690,13 @@ local function startAutoQuest()
         if not step then
             st.lastStepTask = nil
             local turnId = cfg.questId or q.giverId or q.key
-            local gPos, gid = pickGiver(myRp.Position, turnId)
+            local gPos, gid = st.cachedTurnPos, st.cachedTurnId
+            if not gPos or st.cachedTurnWant ~= turnId or (now - (st.lastTurnScan or 0)) >= 0.4 then
+                st.lastTurnScan = now
+                st.cachedTurnWant = turnId
+                gPos, gid = pickGiver(myRp.Position, turnId)
+                st.cachedTurnPos, st.cachedTurnId = gPos, gid
+            end
             local target = q.giverPos or gPos
             if target then
                 if (target - myRp.Position).Magnitude > 400 and st.exitAttempts < 3 then
@@ -2692,7 +2756,8 @@ local function startAutoQuest()
                 st.holdUntil = 0
             end
 
-            if not st.mob then
+            if not st.mob and (now - (st.lastMobScan or 0)) >= 0.15 then
+                st.lastMobScan = now
                 st.mob = pickMob(myRp.Position, step.target)
                 if st.mob then
                     st.mobHeight, st.mobFootOffset = measureMob(st.mob)
@@ -2730,31 +2795,33 @@ local function startAutoQuest()
                     askGuide("NearestMob", step.target, now)
                 end
 
-                local cands = gatherCandidates(step, myRp.Position, now)
                 local nav = st.nav
-
-                if nav.target and nav.mode ~= "PORTAL" and #cands > 0 then
-                    local top = cands[1]
-                    if top.priority < nav.target.priority
-                        and (now - nav.committedAt) >= cfg.minCommitTime
-                        and (top.pos - nav.target.pos).Magnitude > 40
-                    then
-                        nav.target = top
+                local needCands = (not nav.target) or (nav.mode ~= "PORTAL" and (now - nav.committedAt) >= cfg.minCommitTime and (now - (st.lastCandScan or 0)) >= 0.5)
+                if needCands then
+                    st.lastCandScan = now
+                    local cands = gatherCandidates(step, myRp.Position, now)
+                    if nav.target and nav.mode ~= "PORTAL" and #cands > 0 then
+                        local top = cands[1]
+                        if top.priority < nav.target.priority
+                            and (top.pos - nav.target.pos).Magnitude > 40
+                        then
+                            nav.target = top
+                            nav.committedAt = now
+                            nav.mode = (top.kind == "PORTAL") and "PORTAL" or "TRAVEL"
+                            nav.dwellStart = 0
+                        end
+                    end
+                    if not nav.target then
+                        if #cands == 0 then return end
+                        nav.target = cands[1]
                         nav.committedAt = now
-                        nav.mode = (top.kind == "PORTAL") and "PORTAL" or "TRAVEL"
+                        nav.mode = (nav.target.kind == "PORTAL") and "PORTAL" or "TRAVEL"
                         nav.dwellStart = 0
+                        st.doorScanStart = 0
+                        st.doorSettleAt = 0
                     end
                 end
-
-                if not nav.target then
-                    if #cands == 0 then return end
-                    nav.target = cands[1]
-                    nav.committedAt = now
-                    nav.mode = (nav.target.kind == "PORTAL") and "PORTAL" or "TRAVEL"
-                    nav.dwellStart = 0
-                    st.doorScanStart = 0
-                    st.doorSettleAt = 0
-                end
+                if not nav.target then return end
 
                 local tgt = nav.target
 
@@ -3006,7 +3073,7 @@ do
                 cfg.questId = tostring(choice)
                 if ui.questBox then ui.questBox:SetValue(cfg.questId) end
             end
-            st.travelTargetId = nil
+            st.travelTargetId = nil; st.cachedGiverPos = nil; st.lastGiverScan = 0
             saveCfg()
         end
     )
@@ -3025,7 +3092,7 @@ do
                 cfg.questId = clean
                 if ui.questDrop then ui.questDrop:SetValue(clean, false) end
             end
-            st.travelTargetId = nil
+            st.travelTargetId = nil; st.cachedGiverPos = nil; st.lastGiverScan = 0
             saveCfg()
         end
     )
@@ -3038,7 +3105,7 @@ do
         function(text)
             cfg.blacklist = parseBlacklistString(text)
             syncSkippedFromBlacklist(false)
-            st.travelTargetId = nil
+            st.travelTargetId = nil; st.cachedGiverPos = nil; st.lastGiverScan = 0
             st.allSkippedNotified = false
             saveCfg()
             say("Blacklist updated", true)
@@ -3084,7 +3151,7 @@ do
             syncSkippedFromBlacklist(false)
             table.clear(st.talkTries)
             table.clear(st.turnInTries)
-            st.travelTargetId = nil
+            st.travelTargetId = nil; st.cachedGiverPos = nil; st.lastGiverScan = 0
             st.allSkippedNotified = false
             say("Skipped quest list reset", true)
         end
