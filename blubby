@@ -152,20 +152,16 @@ local uiState = {
 local cfg = {
     questId = nil,
     blacklist = { ["Q0.5"] = true },
-    notify = true,
-    fillStamina = true,
     useSkill = true,
     useMode = true,
     autoParry = true,
     autoDodge = true,
-    holdMob = true,
-    holdDist = 4.0,
-    evadeExtraDepth = 12,
+    evadeExtraDepth = 14,
     skillCooldown = 2.2,
     swingCooldown = 0.65,
     posMode = "below",
     hitAndRun = false,
-    belowDepth = 8.5,
+    belowDepth = 7.5,
     belowOffset = 1.0,
     safeHeight = 16,
     aboveHeight = 7.0,
@@ -226,14 +222,10 @@ local function buildCfgPayload()
         antiAfk = uiState.antiAfk == true,
         questId = cfg.questId,
         blacklist = bl,
-        notify = cfg.notify == true,
-        fillStamina = cfg.fillStamina == true,
         useSkill = cfg.useSkill == true,
         useMode = cfg.useMode == true,
         autoParry = cfg.autoParry == true,
         autoDodge = cfg.autoDodge == true,
-        holdMob = cfg.holdMob == true,
-        holdDist = cfg.holdDist,
         evadeExtraDepth = cfg.evadeExtraDepth,
         skillCooldown = cfg.skillCooldown,
         swingCooldown = cfg.swingCooldown,
@@ -309,15 +301,14 @@ local function loadCfg()
     end
 
     local boolKeys = {
-        "notify", "fillStamina", "useSkill", "useMode", "autoParry",
-        "autoDodge", "holdMob", "hitAndRun", "noclip"
+        "useSkill", "useMode", "autoParry", "autoDodge", "hitAndRun", "noclip"
     }
     for _, k in ipairs(boolKeys) do
         if type(d[k]) == "boolean" then cfg[k] = d[k] end
     end
 
     local numKeys = {
-        "holdDist", "evadeExtraDepth", "skillCooldown", "swingCooldown",
+        "evadeExtraDepth", "skillCooldown", "swingCooldown",
         "belowDepth", "belowOffset", "safeHeight", "aboveHeight",
         "aboveBack", "backDist", "heightOff", "speed", "strikeDist",
         "dwellDefault", "respawnGrace"
@@ -342,7 +333,6 @@ local ui = {
 }
 
 local function say(txt, ok)
-    if not cfg.notify then return end
     if win and type(win.Notify) == "function" then
         elevate()
         pcall(function()
@@ -368,10 +358,9 @@ local st = {
     mob = nil,
     mobHeight = 6,
     mobFootOffset = 3,
-    mobAnchorPos = nil,
-    lastHoldPos = nil,
     parryFacePos = nil,
     parryFaceUntil = 0,
+    threatUntil = 0,
     lastStepTask = nil,
     travelTargetId = nil,
     allSkippedNotified = false,
@@ -954,8 +943,6 @@ local function attemptDoor(prompt, mode, myRp, doorAnchorPos)
                 st.doorAttempts = 0
                 st.exitAttempts = 0
                 st.mob = nil
-                st.mobAnchorPos = nil
-                st.lastHoldPos = nil
                 st.remotePos = nil
                 st.mobWaitUntil = os.clock() + 1.8
                 st.nav.mode = "SELECT"
@@ -1018,10 +1005,9 @@ local function resetDiscovery()
     st.mob = nil
     st.mobHeight = 6
     st.mobFootOffset = 3
-    st.mobAnchorPos = nil
-    st.lastHoldPos = nil
     st.parryFacePos = nil
     st.parryFaceUntil = 0
+    st.threatUntil = 0
     st.remotePos = nil
     st.remoteTried = false
     st.lastKillPos = nil
@@ -1223,8 +1209,6 @@ local function hookMobsFolder(folder)
                         if not mobAlive(st.mob) then
                             st.mob = child
                             st.mobHeight, st.mobFootOffset = measureMob(child)
-                            st.mobAnchorPos = rp.Position
-                            st.lastHoldPos = nil
                             st.inRangeAt = 0
                             st.holdUntil = 0
                             st.nav.mode = "SELECT"
@@ -1490,7 +1474,6 @@ local function askGuide(action, arg, now)
 end
 
 local function fillStam()
-    if not cfg.fillStamina then return end
     local gg = pgui:FindFirstChild("GameGui")
     local stam = gg and gg:FindFirstChild("Stamina")
     local stats = lp:FindFirstChild("PlayerStats")
@@ -1527,14 +1510,17 @@ end
 
 local inputFn, cfgFn = getBinds()
 
-local function canParry(now)
+local function canParryAt(sTime)
     if not (cfg.autoParry and combatAct) then return false end
-    if now - st.lastParry < 0.35 then return false end
-    local sNow = workspace:GetServerTimeNow()
-    if sNow < (tonumber(lp:GetAttribute("ParryReadyAt")) or 0) then return false end
     if lp:GetAttribute("GuardBroken") then return false end
-    if sNow < (tonumber(lp:GetAttribute("PostMotionUntil")) or 0) then return false end
+    if sTime < (tonumber(lp:GetAttribute("ParryReadyAt")) or 0) then return false end
+    if sTime < (tonumber(lp:GetAttribute("PostMotionUntil")) or 0) then return false end
     return true
+end
+
+local function canParry(now)
+    if now - st.lastParry < 0.35 then return false end
+    return canParryAt(workspace:GetServerTimeNow())
 end
 
 local function tryParry(now, facePos)
@@ -1571,12 +1557,13 @@ end
 local function checkBossTelegraphs(myPos)
     if not (okBossFx and type(bossFx) == "table" and type(bossFx.handles) == "table") then return end
     local sNow = workspace:GetServerTimeNow()
+    local now = os.clock()
     for id, h in pairs(bossFx.handles) do
         if type(h) == "table" and not h.removed and not h.cancelAt and not h.struckAt then
             local k = h.kind
             if (k == "parry" or k == "dodge") and type(h.hitAt) == "number" and not st.handledBossFx[id] then
                 local rem = h.hitAt - sNow
-                if rem > 0 and rem <= 0.22 then
+                if rem > 0 and rem <= 0.55 then
                     local inZone = true
                     local facePos = nil
                     if h.part and h.part:IsA("BasePart") then
@@ -1585,8 +1572,14 @@ local function checkBossTelegraphs(myPos)
                         facePos = h.part.Position
                     end
                     if inZone then
-                        st.handledBossFx[id] = true
-                        reactToThreat(k, rem, facePos)
+                        st.threatUntil = math.max(st.threatUntil, now + rem + 0.08)
+                        if k == "dodge" or not canParryAt(h.hitAt - 0.14) then
+                            st.handledBossFx[id] = true
+                            reactToThreat("dodge", rem, facePos)
+                        elseif rem <= 0.22 then
+                            st.handledBossFx[id] = true
+                            reactToThreat("parry", rem, facePos)
+                        end
                     end
                 end
             end
@@ -1845,8 +1838,6 @@ local function stopAutoQuest(silent)
         end)
     end
     st.mob = nil
-    st.mobAnchorPos = nil
-    st.lastHoldPos = nil
     st.doorBusy = false
     st.travelTargetId = nil
     updateStatusLabel()
@@ -1883,70 +1874,89 @@ local function startAutoQuest()
 
     table.insert(st.conns, questEv.OnClientEvent:Connect(function(act, a, b)
         if not st.alive then return end
-            if act == "AssignTask" and type(a) == "string" then
-                if q.batchClosed then
-                    resetQ()
-                    q.batchClosed = false
-                end
-                if not q.steps[a] then
-                    q.steps[a] = { task = a, kind = "Other", current = 0, amount = 1, done = false }
-                    table.insert(q.arrival, a)
-                end
-                q.active = true
-            elseif act == "ChangeAmount" and type(a) == "string" and type(b) == "string" then
-                local s = q.steps[b]
-                if not s then
-                    s = { task = b, kind = "Other", current = 0, amount = 1, done = false }
-                    q.steps[b] = s
-                    table.insert(q.arrival, b)
-                end
-                local c, t = string.match(a, "^%s*(%d+)%s*/%s*(%d+)%s*$")
-                s.current = tonumber(c) or 0
-                if tonumber(t) and tonumber(t) > 0 then s.amount = tonumber(t) end
-                if s.amount > 0 and s.current >= s.amount then s.done = true end
-                q.active = true
-            elseif act == "DoneTask" and type(a) == "string" then
-                local s = q.steps[a]
-                if s then
-                    s.done = true
-                    s.current = s.amount
-                end
-                st.remotePos = nil
-            elseif act == "ListRewards" then
-                q.batchClosed = true
-                q.key = tostring(b or "")
-                q.active = true
-                st.allSkippedNotified = false
-                table.clear(st.talkTries)
-                table.clear(st.turnInTries)
-                fetchDesc(q.key)
-            elseif act == "Done" then
+        if act == "AssignTask" and type(a) == "string" then
+            if q.batchClosed then
                 resetQ()
+                q.batchClosed = false
             end
+            if not q.steps[a] then
+                q.steps[a] = { task = a, kind = "Other", current = 0, amount = 1, done = false }
+                table.insert(q.arrival, a)
+            end
+            q.active = true
+        elseif act == "ChangeAmount" and type(a) == "string" and type(b) == "string" then
+            local s = q.steps[b]
+            if not s then
+                s = { task = b, kind = "Other", current = 0, amount = 1, done = false }
+                q.steps[b] = s
+                table.insert(q.arrival, b)
+            end
+            local c, t = string.match(a, "^%s*(%d+)%s*/%s*(%d+)%s*$")
+            s.current = tonumber(c) or 0
+            if tonumber(t) and tonumber(t) > 0 then s.amount = tonumber(t) end
+            if s.amount > 0 and s.current >= s.amount then s.done = true end
+            q.active = true
+        elseif act == "DoneTask" and type(a) == "string" then
+            local s = q.steps[a]
+            if s then
+                s.done = true
+                s.current = s.amount
+            end
+            st.remotePos = nil
+        elseif act == "ListRewards" then
+            q.batchClosed = true
+            q.key = tostring(b or "")
+            q.active = true
+            st.allSkippedNotified = false
+            table.clear(st.talkTries)
+            table.clear(st.turnInTries)
+            fetchDesc(q.key)
+        elseif act == "Done" then
+            resetQ()
+        end
     end))
 
     if combatFx and combatFx:IsA("RemoteEvent") then
-        table.insert(st.conns, combatFx.OnClientEvent:Connect(function(kind, src, _, windup)
-            if not (st.alive and kind == "glint" and typeof(src) == "Instance") then return end
+        table.insert(st.conns, combatFx.OnClientEvent:Connect(function(kind, src, p3, windup)
+            if not st.alive then return end
+            if kind == "parry" and p3 == lp then
+                st.threatUntil = 0
+                st.evadeUntil = 0
+                return
+            end
+            if not (kind == "glint" and typeof(src) == "Instance") then return end
             local ch = lp.Character
             local myRp = ch and ch:FindFirstChild("HumanoidRootPart")
             local srcRp = rootOf(src)
             if not (myRp and srcRp) then return end
             local threatRange = mobAttackRange(src) + 4
-            local srcPos = (src == st.mob and st.mobAnchorPos) or srcRp.Position
-            if (srcPos - myRp.Position).Magnitude > threatRange then return end
+            if (srcRp.Position - myRp.Position).Magnitude > threatRange then return end
 
+            local now = os.clock()
             local dur = math.clamp(tonumber(windup) or 0.45, 0.15, 2.0)
-            local delaySec = math.max(0, dur - 0.16)
+            local delaySec = math.max(0, dur - 0.14)
+            st.threatUntil = math.max(st.threatUntil, now + dur + 0.08)
+
+            if not canParryAt(workspace:GetServerTimeNow() + delaySec) then
+                if cfg.autoDodge then
+                    st.evadeUntil = math.max(st.evadeUntil, now + dur + 0.25)
+                    task.delay(math.max(0, dur - 0.12), function()
+                        if st.alive and mobAlive(src) then
+                            tryDash(os.clock())
+                        end
+                    end)
+                end
+                return
+            end
+
             task.delay(delaySec, function()
                 if not (st.alive and mobAlive(src)) then return end
                 local curCh = lp.Character
                 local curRp = curCh and curCh:FindFirstChild("HumanoidRootPart")
                 local curSrcRp = rootOf(src)
                 if not (curRp and curSrcRp) then return end
-                local curPos = (src == st.mob and st.mobAnchorPos) or curSrcRp.Position
-                if (curPos - curRp.Position).Magnitude > (mobAttackRange(src) + 4) then return end
-                reactToThreat("parry", 0.18, curPos)
+                if (curSrcRp.Position - curRp.Position).Magnitude > (mobAttackRange(src) + 4) then return end
+                reactToThreat("parry", 0.18, curSrcRp.Position)
             end)
         end))
     end
@@ -2079,14 +2089,12 @@ local function startAutoQuest()
 
         if step.kind == "Kill" then
             if st.mob and not mobAlive(st.mob) then
-                local deadPos = st.mobAnchorPos or (rootOf(st.mob) and rootOf(st.mob).Position)
-                if deadPos then
-                    st.lastKillPos = deadPos
+                local deadRp = rootOf(st.mob)
+                if deadRp then
+                    st.lastKillPos = deadRp.Position
                     st.respawnWaitUntil = now + cfg.respawnGrace
                 end
                 st.mob = nil
-                st.mobAnchorPos = nil
-                st.lastHoldPos = nil
                 st.inRangeAt = 0
                 st.holdUntil = 0
             end
@@ -2097,15 +2105,11 @@ local function startAutoQuest()
                     st.mobHeight, st.mobFootOffset = measureMob(st.mob)
                     st.inRangeAt = 0
                     st.holdUntil = 0
-                    st.lastHoldPos = nil
                     st.nav.mode = "SELECT"
                     st.nav.target = nil
                     local rp = rootOf(st.mob)
-                    if rp then
-                        st.mobAnchorPos = rp.Position
-                        if step.target then
-                            recordMobSpawn(step.target, rp.Position, st.doorEntered and st.lastEnteredDoorPos or nil)
-                        end
+                    if rp and step.target then
+                        recordMobSpawn(step.target, rp.Position, st.doorEntered and st.lastEnteredDoorPos or nil)
                     end
                 end
             end
@@ -2233,34 +2237,27 @@ local function startAutoQuest()
             local tRp = rootOf(st.mob)
             if not tRp then
                 st.mob = nil
-                st.mobAnchorPos = nil
-                st.lastHoldPos = nil
                 return
             end
-
-            if not st.lastHoldPos or (tRp.Position - st.lastHoldPos).Magnitude > 1.5 then
-                st.mobAnchorPos = tRp.Position
-            end
-            local anchorPos = st.mobAnchorPos or tRp.Position
 
             local c = _G.CV4Cfg
             local casting = _G.SBOSkillKit and _G.SBOSkillKit.casting and _G.SBOSkillKit.casting()
             local evading = now < st.evadeUntil
             local holdingSwing = cfg.hitAndRun and (now < st.holdUntil)
-            local wantStrike = (not evading) and ((not cfg.hitAndRun) or holdingSwing or canSwing(c, now))
+            local wantStrike = (not evading) and (now >= st.threatUntil) and ((not cfg.hitAndRun) or holdingSwing or canSwing(c, now))
 
             local flatBack = Vector3.new(-tRp.CFrame.LookVector.X, 0, -tRp.CFrame.LookVector.Z)
             if flatBack.Magnitude < 0.05 then flatBack = Vector3.new(0, 0, 1) else flatBack = flatBack.Unit end
 
             local strikePos
             if cfg.posMode == "below" then
-                local feetY = anchorPos.Y - (st.mobFootOffset or 3)
-                strikePos = Vector3.new(anchorPos.X, feetY - cfg.belowDepth, anchorPos.Z) + flatBack * cfg.belowOffset
+                local feetY = tRp.Position.Y - (st.mobFootOffset or 3)
+                strikePos = Vector3.new(tRp.Position.X, feetY - cfg.belowDepth, tRp.Position.Z) + flatBack * cfg.belowOffset
             elseif cfg.posMode == "above" then
                 local strikeH = math.max(cfg.aboveHeight, st.mobHeight * 0.5 + 3.5)
-                strikePos = anchorPos + Vector3.new(0, strikeH, 0) + flatBack * cfg.aboveBack
+                strikePos = tRp.Position + Vector3.new(0, strikeH, 0) + flatBack * cfg.aboveBack
             else
-                strikePos = anchorPos + Vector3.new(0, cfg.heightOff, 0) + flatBack * cfg.backDist
+                strikePos = tRp.Position + Vector3.new(0, cfg.heightOff, 0) + flatBack * cfg.backDist
             end
 
             local goalPos = strikePos
@@ -2275,22 +2272,10 @@ local function startAutoQuest()
             elseif cfg.posMode == "above" and cfg.hitAndRun and not wantStrike then
                 local strikeH = math.max(cfg.aboveHeight, st.mobHeight * 0.5 + 3.5)
                 local hoverH = math.max(cfg.safeHeight, strikeH + 7)
-                goalPos = anchorPos + Vector3.new(0, hoverH, 0) + flatBack * cfg.aboveBack
+                goalPos = tRp.Position + Vector3.new(0, hoverH, 0) + flatBack * cfg.aboveBack
             end
 
-            local holdPos = nil
-            if cfg.holdMob and not evading and (strikePos - myRp.Position).Magnitude <= (cfg.strikeDist + 2) then
-                local flatFwd = Vector3.new(myRp.CFrame.LookVector.X, 0, myRp.CFrame.LookVector.Z)
-                if flatFwd.Magnitude < 0.05 then flatFwd = Vector3.new(0, 0, -1) else flatFwd = flatFwd.Unit end
-                holdPos = myRp.Position + flatFwd * cfg.holdDist
-            end
-
-            local lookTarget = anchorPos
-            if now < st.parryFaceUntil and st.parryFacePos then
-                lookTarget = st.parryFacePos
-            elseif holdPos then
-                lookTarget = holdPos
-            end
+            local lookTarget = (now < st.parryFaceUntil and st.parryFacePos) or tRp.Position
 
             if not casting then
                 flyTo(myRp, goalPos, lookTarget, dt)
@@ -2299,15 +2284,6 @@ local function startAutoQuest()
                 if v.Y < 0 then
                     myRp.AssemblyLinearVelocity = Vector3.new(v.X, 0, v.Z)
                 end
-            end
-
-            if holdPos then
-                tRp.CFrame = CFrame.new(holdPos, Vector3.new(myRp.Position.X, holdPos.Y, myRp.Position.Z))
-                tRp.AssemblyLinearVelocity = Vector3.zero
-                tRp.AssemblyAngularVelocity = Vector3.zero
-                st.lastHoldPos = holdPos
-            else
-                st.lastHoldPos = nil
             end
 
             ensureSword(inputFn, cfgFn, c, now)
@@ -2508,16 +2484,6 @@ do
     ui.spotsLbl = catUtil:CreateLabel("Saved Spots (Floor): 0 mobs (0 spots)")
     updateSpotsLabel()
 
-    catUtil:CreateToggle(
-        "Notifications",
-        "Show toast notifications for quest & door status",
-        cfg.notify,
-        function(on)
-            cfg.notify = on
-            saveCfg()
-        end
-    )
-
     catUtil:CreateKeybind(
         "Menu Keybind",
         "Keyboard shortcut to toggle the Syntaxis UI",
@@ -2579,19 +2545,8 @@ do
         saveCfg()
     end)
 
-    catCombat:CreateToggle("Hold Mob", "Anchor and face the target mob in front of you", cfg.holdMob, function(on)
-        cfg.holdMob = on
-        if not on then st.lastHoldPos = nil end
-        saveCfg()
-    end)
-
     catCombat:CreateToggle("Hit & Run", "Pull back between swings and skills (Above mode)", cfg.hitAndRun, function(on)
         cfg.hitAndRun = on
-        saveCfg()
-    end)
-
-    catCombat:CreateToggle("Infinite Stamina", "Keep stamina topped off while Auto Quest is active", cfg.fillStamina, function(on)
-        cfg.fillStamina = on
         saveCfg()
     end)
 
@@ -2643,11 +2598,6 @@ do
 
     catPos:CreateSlider("Back Distance", "Distance behind mob in Back mode", 1, 15, cfg.backDist, 0.5, function(v)
         cfg.backDist = v
-        queueSave()
-    end)
-
-    catPos:CreateSlider("Hold Distance", "Distance in front of you when holding mob", 1, 12, cfg.holdDist, 0.5, function(v)
-        cfg.holdDist = v
         queueSave()
     end)
 
