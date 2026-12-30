@@ -1,0 +1,2721 @@
+-- ==============================================================================
+-- [ SYNTAXIS HUB - SBO:R (blubby) ]
+-- Built with SyntaxisLib v2.6.0
+-- ==============================================================================
+
+local plrs = game:GetService("Players")
+local rs = game:GetService("ReplicatedStorage")
+local run = game:GetService("RunService")
+local sg = game:GetService("StarterGui")
+local http = game:GetService("HttpService")
+
+local lp = plrs.LocalPlayer or plrs.PlayerAdded:Wait()
+local pgui = lp:WaitForChild("PlayerGui")
+
+local okEnv, envRes = pcall(function()
+    return type(getgenv) == "function" and getgenv() or nil
+end)
+local env = (okEnv and type(envRes) == "table") and envRes or _G
+
+for _, k in ipairs({ "_blubbyOff", "_aqOff" }) do
+    if type(env[k]) == "function" then
+        pcall(env[k])
+        env[k] = nil
+    end
+end
+
+local lastErr = {}
+local function bark(tag, msg)
+    local k = tostring(tag) .. ":" .. tostring(msg)
+    if lastErr[k] and (os.clock() - lastErr[k]) < 5 then return end
+    lastErr[k] = os.clock()
+    warn("[Syntaxis][blubby][" .. tostring(tag) .. "]", msg)
+end
+
+local function getReq()
+    if type(request) == "function" then return request end
+    if type(http_request) == "function" then return http_request end
+    if syn ~= nil and type(syn) == "table" and type(syn.request) == "function" then return syn.request end
+    if http ~= nil and type(http) == "table" and type(http.request) == "function" then return http.request end
+    return nil
+end
+
+local function validBody(res)
+    return type(res) == "string" and #res > 0 and res:sub(1, 1) ~= "<" and res ~= "404: Not Found"
+end
+
+local function loadLib(url)
+    if type(loadstring) ~= "function" then
+        bark("lib", "loadstring unavailable")
+        return nil
+    end
+    local reqFn = getReq()
+    local body, err
+    for i = 1, 3 do
+        local ok, res = pcall(function() return game:HttpGet(url) end)
+        if ok and validBody(res) then
+            body = res
+            break
+        elseif not ok then
+            err = res
+        end
+        local okA, resA = pcall(function() return game:HttpGetAsync(url) end)
+        if okA and validBody(resA) then
+            body = resA
+            break
+        elseif not okA and not err then
+            err = resA
+        end
+        if reqFn then
+            local okR, r = pcall(reqFn, { Url = url, Method = "GET" })
+            if okR and type(r) == "table" then
+                local statusOk = (r.StatusCode == nil or r.StatusCode == 200)
+                local successOk = (r.Success == nil or r.Success == true)
+                if statusOk and successOk and validBody(r.Body) then
+                    body = r.Body
+                    break
+                elseif r.StatusCode ~= nil then
+                    err = "HTTP " .. tostring(r.StatusCode)
+                end
+            elseif not okR then
+                err = r
+            end
+        end
+        if i < 3 then task.wait(0.2 * i) end
+    end
+    if not body then
+        bark("lib", "http fetch failed: " .. tostring(err))
+        return nil
+    end
+    local okC, fn, compileErr = pcall(loadstring, body, "=SyntaxisLib")
+    if not okC or type(fn) ~= "function" then
+        okC, fn, compileErr = pcall(loadstring, body)
+    end
+    if not okC or type(fn) ~= "function" then
+        bark("lib", "compile failed: " .. tostring(compileErr or fn))
+        return nil
+    end
+    local okRun, mod = pcall(fn)
+    if not okRun or type(mod) ~= "table" then
+        bark("lib", "init failed: " .. tostring(mod))
+        return nil
+    end
+    return mod
+end
+
+local lib = loadLib("https://raw.githubusercontent.com/quantumdingle123/GUILib/main/SyntaxisLib.lua")
+if not lib then return end
+
+local function elevate()
+    if type(setthreadidentity) == "function" then
+        pcall(setthreadidentity, 7)
+    elseif type(set_thread_identity) == "function" then
+        pcall(set_thread_identity, 7)
+    elseif type(setidentity) == "function" then
+        pcall(setidentity, 7)
+    elseif syn ~= nil and type(syn) == "table" and type(syn.set_thread_identity) == "function" then
+        pcall(syn.set_thread_identity, 7)
+    elseif lib and lib.Utils and lib.Utils.ElevateIdentity then
+        lib.Utils:ElevateIdentity(7)
+    end
+end
+
+local function findNode(...)
+    local cur = rs
+    for i = 1, select("#", ...) do
+        local name = select(i, ...)
+        cur = cur and cur:FindFirstChild(name)
+    end
+    return cur
+end
+
+local function reqMod(...)
+    local mod = findNode(...)
+    if not mod or not mod:IsA("ModuleScript") then return false, nil end
+    local ok, res = pcall(require, mod)
+    elevate()
+    if not ok then return false, nil end
+    return true, res
+end
+
+local questEv = rs:FindFirstChild("QuestEvent") or rs:WaitForChild("QuestEvent", 15)
+local guideRem = rs:FindFirstChild("QuestGuideRemote")
+local combatAct = rs:FindFirstChild("CombatAction")
+local combatFx = rs:FindFirstChild("CombatFx")
+
+local okNotice, notice = reqMod("Modules", "Utility", "NoticeModule")
+local okSlots, skillSlots = reqMod("Modules", "Shared", "SkillSlots")
+local okAtlas, floorAtlas = reqMod("Modules", "Shared", "FloorAtlas")
+local okBossFx, bossFx = reqMod("Modules", "Shared", "BossFX")
+
+local uiState = {
+    themeName = "Sapphire",
+    transparency = 0,
+    antiAfk = false,
+}
+
+local cfg = {
+    questId = nil,
+    blacklist = { ["Q0.5"] = true },
+    notify = true,
+    fillStamina = true,
+    useSkill = true,
+    useMode = true,
+    autoParry = true,
+    autoDodge = true,
+    holdMob = true,
+    holdDist = 4.0,
+    evadeExtraDepth = 12,
+    skillCooldown = 2.2,
+    swingCooldown = 0.65,
+    posMode = "below",
+    hitAndRun = false,
+    belowDepth = 8.5,
+    belowOffset = 1.0,
+    safeHeight = 16,
+    aboveHeight = 7.0,
+    aboveBack = 1.5,
+    backDist = 5.5,
+    heightOff = 0.5,
+    speed = 90,
+    strikeDist = 3.5,
+    settleTime = 0.12,
+    strikeHold = 0.45,
+    skillHold = 0.75,
+    dwellDefault = 2.5,
+    dwellValidated = 4.0,
+    respawnGrace = 3.5,
+    minCommitTime = 2.5,
+    candidateCooldown = 120,
+    spotsFile = "sbor_spots.json",
+    noclip = true,
+}
+
+local cfgFolder = "Syntaxis"
+local cfgPath = cfgFolder .. "/sbor_blubby.json"
+local saveGen = 0
+
+local function blacklistToString(bl)
+    local out = {}
+    if type(bl) == "table" then
+        for id, on in pairs(bl) do
+            if on and type(id) == "string" and id ~= "" then
+                table.insert(out, id)
+            end
+        end
+    end
+    table.sort(out)
+    return table.concat(out, ", ")
+end
+
+local function parseBlacklistString(raw)
+    local out = {}
+    if type(raw) == "string" then
+        for tok in string.gmatch(raw, "[^,%s;]+") do
+            if tok ~= "" then
+                out[tok] = true
+            end
+        end
+    end
+    return out
+end
+
+local function buildCfgPayload()
+    local bl = {}
+    for id, on in pairs(cfg.blacklist) do
+        if on then bl[id] = true end
+    end
+    return {
+        themeName = uiState.themeName,
+        transparency = uiState.transparency,
+        antiAfk = uiState.antiAfk == true,
+        questId = cfg.questId,
+        blacklist = bl,
+        notify = cfg.notify == true,
+        fillStamina = cfg.fillStamina == true,
+        useSkill = cfg.useSkill == true,
+        useMode = cfg.useMode == true,
+        autoParry = cfg.autoParry == true,
+        autoDodge = cfg.autoDodge == true,
+        holdMob = cfg.holdMob == true,
+        holdDist = cfg.holdDist,
+        evadeExtraDepth = cfg.evadeExtraDepth,
+        skillCooldown = cfg.skillCooldown,
+        swingCooldown = cfg.swingCooldown,
+        posMode = cfg.posMode,
+        hitAndRun = cfg.hitAndRun == true,
+        belowDepth = cfg.belowDepth,
+        belowOffset = cfg.belowOffset,
+        safeHeight = cfg.safeHeight,
+        aboveHeight = cfg.aboveHeight,
+        aboveBack = cfg.aboveBack,
+        backDist = cfg.backDist,
+        heightOff = cfg.heightOff,
+        speed = cfg.speed,
+        strikeDist = cfg.strikeDist,
+        dwellDefault = cfg.dwellDefault,
+        respawnGrace = cfg.respawnGrace,
+        noclip = cfg.noclip == true,
+    }
+end
+
+local function saveCfg()
+    if type(writefile) ~= "function" then return false end
+    if type(isfolder) == "function" and type(makefolder) == "function" then
+        local okDir, hasDir = pcall(isfolder, cfgFolder)
+        if okDir and not hasDir then
+            pcall(makefolder, cfgFolder)
+        end
+    end
+    local okEnc, encoded = pcall(http.JSONEncode, http, buildCfgPayload())
+    if not okEnc then return false end
+    local okW = pcall(writefile, cfgPath, encoded)
+    return okW
+end
+
+local function queueSave()
+    if type(writefile) ~= "function" then return end
+    saveGen += 1
+    local gen = saveGen
+    task.delay(0.45, function()
+        if gen == saveGen then
+            saveCfg()
+        end
+    end)
+end
+
+local function loadCfg()
+    if type(readfile) ~= "function" then return end
+    if type(isfile) == "function" and not isfile(cfgPath) then return end
+    local ok, raw = pcall(readfile, cfgPath)
+    if not (ok and type(raw) == "string" and raw ~= "") then return end
+    local okDec, d = pcall(http.JSONDecode, http, raw)
+    if not (okDec and type(d) == "table") then return end
+
+    if type(d.themeName) == "string" and d.themeName ~= "" then uiState.themeName = d.themeName end
+    if type(d.transparency) == "number" then uiState.transparency = math.clamp(d.transparency, 0, 100) end
+    if type(d.antiAfk) == "boolean" then uiState.antiAfk = d.antiAfk end
+
+    if type(d.questId) == "string" and d.questId ~= "" then
+        cfg.questId = d.questId
+    else
+        cfg.questId = nil
+    end
+    if type(d.blacklist) == "table" then
+        cfg.blacklist = {}
+        for k, v in pairs(d.blacklist) do
+            if type(k) == "string" and k ~= "" and v == true then
+                cfg.blacklist[k] = true
+            end
+        end
+    end
+    if d.posMode == "below" or d.posMode == "above" or d.posMode == "back" then
+        cfg.posMode = d.posMode
+    end
+
+    local boolKeys = {
+        "notify", "fillStamina", "useSkill", "useMode", "autoParry",
+        "autoDodge", "holdMob", "hitAndRun", "noclip"
+    }
+    for _, k in ipairs(boolKeys) do
+        if type(d[k]) == "boolean" then cfg[k] = d[k] end
+    end
+
+    local numKeys = {
+        "holdDist", "evadeExtraDepth", "skillCooldown", "swingCooldown",
+        "belowDepth", "belowOffset", "safeHeight", "aboveHeight",
+        "aboveBack", "backDist", "heightOff", "speed", "strikeDist",
+        "dwellDefault", "respawnGrace"
+    }
+    for _, k in ipairs(numKeys) do
+        if type(d[k]) == "number" then cfg[k] = d[k] end
+    end
+end
+
+loadCfg()
+
+local win = nil
+local ui = {
+    unloaded = false,
+    statusLbl = nil,
+    spotsLbl = nil,
+    autoToggle = nil,
+    questDrop = nil,
+    questBox = nil,
+    lastStatusText = "",
+    lastStatusTick = 0,
+}
+
+local function say(txt, ok)
+    if not cfg.notify then return end
+    if win and type(win.Notify) == "function" then
+        elevate()
+        pcall(function()
+            win:Notify({
+                Title = "Auto Quest",
+                Content = tostring(txt),
+                Duration = 2.5,
+            })
+        end)
+        return
+    end
+    if okNotice and type(notice) == "table" and type(notice.Notify) == "function" then
+        pcall(notice.Notify, "Auto Quest", txt, ok)
+    else
+        pcall(function()
+            sg:SetCore("SendNotification", { Title = "Auto Quest", Text = txt, Duration = 2.5 })
+        end)
+    end
+end
+
+local st = {
+    alive = false,
+    mob = nil,
+    mobHeight = 6,
+    mobFootOffset = 3,
+    mobAnchorPos = nil,
+    lastHoldPos = nil,
+    parryFacePos = nil,
+    parryFaceUntil = 0,
+    lastStepTask = nil,
+    travelTargetId = nil,
+    allSkippedNotified = false,
+    inRangeAt = 0,
+    lastSwing = 0,
+    lastSkill = 0,
+    lastParry = 0,
+    lastDash = 0,
+    evadeUntil = 0,
+    handledBossFx = {},
+    holdUntil = 0,
+    lastEquip = 0,
+    lastTalk = 0,
+    lastCancel = 0,
+    lastQuery = 0,
+    lastAccept = 0,
+    lastUiSync = 0,
+    equipping = false,
+    swordReady = false,
+    doorBusy = false,
+    doorEntered = false,
+    lastEnteredDoorPos = nil,
+    lastDoorAt = 0,
+    lastExitProbe = 0,
+    doorAttempts = 0,
+    exitAttempts = 0,
+    doorScanStart = 0,
+    doorSettleAt = 0,
+    mobWaitUntil = 0,
+    remotePos = nil,
+    remoteTried = false,
+    lastKillPos = nil,
+    respawnWaitUntil = 0,
+    nav = {
+        mode = "SELECT",
+        target = nil,
+        committedAt = 0,
+        dwellStart = 0,
+        anchorPos = nil,
+        probePoints = {},
+        fieldPoints = {},
+        cooldowns = {},
+    },
+    giverCache = {},
+    cachingGivers = false,
+    spots = {},
+    talkTries = {},
+    turnInTries = {},
+    skipped = {},
+    conns = {},
+}
+
+local function syncSkippedFromBlacklist(keepRuntime)
+    if not keepRuntime then
+        table.clear(st.skipped)
+    end
+    for id, v in pairs(cfg.blacklist) do
+        if v then st.skipped[id] = true end
+    end
+end
+syncSkippedFromBlacklist(false)
+
+local q = {
+    active = false,
+    ready = false,
+    guided = true,
+    key = "",
+    batchClosed = true,
+    order = {},
+    arrival = {},
+    steps = {},
+    giverPos = nil,
+    giverId = nil,
+    tok = 0,
+}
+
+local placeKey = tostring(game.PlaceId)
+
+local function updateSpotsLabel()
+    if not ui.spotsLbl then return end
+    local floorTbl = st.spots[placeKey]
+    local mobCount, spotCount = 0, 0
+    if type(floorTbl) == "table" then
+        for _, list in pairs(floorTbl) do
+            if type(list) == "table" and #list > 0 then
+                mobCount += 1
+                spotCount += #list
+            end
+        end
+    end
+    ui.spotsLbl:SetText(string.format("Saved Spots (Floor): %d mobs (%d spots)", mobCount, spotCount))
+end
+
+local function writeSpotsFile()
+    updateSpotsLabel()
+    if type(writefile) ~= "function" then return end
+    local okEnc, raw = pcall(http.JSONEncode, http, st.spots)
+    if okEnc then pcall(writefile, cfg.spotsFile, raw) end
+end
+
+local function loadSpots()
+    if type(readfile) ~= "function" then return end
+    if type(isfile) == "function" and not isfile(cfg.spotsFile) then return end
+    local ok, raw = pcall(readfile, cfg.spotsFile)
+    if not (ok and type(raw) == "string" and raw ~= "") then return end
+    local okDec, tbl = pcall(http.JSONDecode, http, raw)
+    if not (okDec and type(tbl) == "table") then return end
+
+    for _, mobsTbl in pairs(tbl) do
+        if type(mobsTbl) == "table" then
+            for mKey, val in pairs(mobsTbl) do
+                if type(val) == "table" and val.x and val.y and val.z then
+                    mobsTbl[mKey] = {
+                        { x = val.x, y = val.y, z = val.z, hits = 1, misses = 0, lastSeen = os.time() }
+                    }
+                end
+            end
+        end
+    end
+    st.spots = tbl
+end
+
+local function vecFromEntry(e)
+    if type(e) == "table" and e.x and e.y and e.z then
+        return Vector3.new(e.x, e.y, e.z)
+    end
+    return nil
+end
+
+local function recordMobSpawn(mobName, pos, doorPos)
+    if type(mobName) ~= "string" or mobName == "" or typeof(pos) ~= "Vector3" then return end
+    local mKey = mobName:lower()
+    st.spots[placeKey] = st.spots[placeKey] or {}
+    local list = st.spots[placeKey][mKey]
+    if type(list) ~= "table" then
+        list = {}
+        st.spots[placeKey][mKey] = list
+    end
+
+    local nowUnix = os.time()
+    local best = nil
+    for _, entry in ipairs(list) do
+        local ep = vecFromEntry(entry)
+        if ep and (ep - pos).Magnitude < 45 then
+            best = entry
+            break
+        end
+    end
+
+    if best then
+        best.hits = math.min((best.hits or 1) + 1, 50)
+        best.misses = 0
+        best.lastSeen = nowUnix
+        best.x = math.floor((best.x * 0.7 + pos.X * 0.3) + 0.5)
+        best.y = math.floor((best.y * 0.7 + pos.Y * 0.3) + 0.5)
+        best.z = math.floor((best.z * 0.7 + pos.Z * 0.3) + 0.5)
+        if typeof(doorPos) == "Vector3" then
+            best.door = {
+                x = math.floor(doorPos.X + 0.5),
+                y = math.floor(doorPos.Y + 0.5),
+                z = math.floor(doorPos.Z + 0.5),
+            }
+        end
+    else
+        local entry = {
+            x = math.floor(pos.X + 0.5),
+            y = math.floor(pos.Y + 0.5),
+            z = math.floor(pos.Z + 0.5),
+            hits = 1,
+            misses = 0,
+            lastSeen = nowUnix,
+        }
+        if typeof(doorPos) == "Vector3" then
+            entry.door = {
+                x = math.floor(doorPos.X + 0.5),
+                y = math.floor(doorPos.Y + 0.5),
+                z = math.floor(doorPos.Z + 0.5),
+            }
+        end
+        table.insert(list, entry)
+        if #list > 6 then
+            table.sort(list, function(a, b)
+                return ((a.hits or 1) - (a.misses or 0)) > ((b.hits or 1) - (b.misses or 0))
+            end)
+            while #list > 6 do table.remove(list) end
+        end
+    end
+
+    writeSpotsFile()
+end
+
+local function recordSpotMiss(mobName, spotEntry)
+    if not (mobName and spotEntry) then return end
+    local floorTbl = st.spots[placeKey]
+    local list = floorTbl and floorTbl[mobName:lower()]
+    if type(list) ~= "table" then return end
+
+    spotEntry.misses = (spotEntry.misses or 0) + 1
+    if spotEntry.misses >= 3 and spotEntry.misses > (spotEntry.hits or 1) then
+        for i = #list, 1, -1 do
+            if list[i] == spotEntry then
+                table.remove(list, i)
+                break
+            end
+        end
+    end
+    writeSpotsFile()
+end
+
+local function getSavedSpots(mobName)
+    if type(mobName) ~= "string" or mobName == "" then return {} end
+    local floorTbl = st.spots[placeKey]
+    local list = floorTbl and floorTbl[mobName:lower()]
+    if type(list) ~= "table" then return {} end
+
+    local out = {}
+    for _, entry in ipairs(list) do
+        local p = vecFromEntry(entry)
+        if p then
+            table.insert(out, {
+                entry = entry,
+                pos = p,
+                doorPos = vecFromEntry(entry.door),
+                score = (entry.hits or 1) * 2 - (entry.misses or 0) * 3,
+            })
+        end
+    end
+    table.sort(out, function(a, b) return a.score > b.score end)
+    return out
+end
+
+local function getRelatedQuestSpots(excludeMobName)
+    local out = {}
+    local exLow = excludeMobName and excludeMobName:lower() or ""
+    for _, s in pairs(q.steps) do
+        if s.kind == "Kill" and type(s.target) == "string" and s.target:lower() ~= exLow then
+            for _, sp in ipairs(getSavedSpots(s.target)) do
+                table.insert(out, sp)
+            end
+        end
+    end
+    return out
+end
+
+local function getCompassTarget()
+    local fx = workspace.Terrain:FindFirstChild("QuestGuideFX")
+    if not fx then return nil, nil end
+    local target = fx:GetAttribute("MapTarget")
+    local kind = fx:GetAttribute("MapKind")
+    if typeof(target) == "Vector3" then
+        return target, kind
+    end
+    return nil, nil
+end
+
+local function rootOf(m)
+    if not m then return nil end
+    local rp = m:FindFirstChild("HumanoidRootPart") or m.PrimaryPart
+    return (rp and rp:IsA("BasePart")) and rp or nil
+end
+
+local function posOf(inst)
+    if not inst then return nil end
+    if inst:IsA("BasePart") then return inst.Position end
+    local rp = rootOf(inst) or inst:FindFirstChild("ProxBase")
+    if rp and rp:IsA("BasePart") then return rp.Position end
+    if inst:IsA("Model") then
+        local ok, cf = pcall(inst.GetPivot, inst)
+        if ok and typeof(cf) == "CFrame" and cf.Position.Magnitude > 1 then
+            return cf.Position
+        end
+    end
+    local p = inst:FindFirstChildWhichIsA("BasePart", true)
+    return p and p.Position or nil
+end
+
+local function getQuestFindPos()
+    local list = #q.order > 0 and q.order or q.arrival
+    for _, name in ipairs(list) do
+        local s = q.steps[name]
+        if s and s.kind == "Find" and typeof(s.position) == "Vector3" then
+            return s.position
+        end
+    end
+    return nil
+end
+
+local function getSurfaceY(x, z, fallbackY)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local ignore = {}
+    if lp.Character then table.insert(ignore, lp.Character) end
+    local mobs = workspace:FindFirstChild("Mobs")
+    if mobs then table.insert(ignore, mobs) end
+    params.FilterDescendantsInstances = ignore
+
+    local topY = math.max((fallbackY or 250) + 150, 500)
+    local res = workspace:Raycast(Vector3.new(x, topY, z), Vector3.new(0, -1000, 0), params)
+    if res and res.Position then
+        return res.Position.Y
+    end
+    return fallbackY or 250
+end
+
+local function resolveNavGoal(tgt, myPos)
+    local p = tgt.pos
+    if tgt.needsGroundY and not st.doorEntered then
+        local horizDist = Vector2.new(p.X - myPos.X, p.Z - myPos.Z).Magnitude
+        local y = (horizDist <= 180) and (getSurfaceY(p.X, p.Z, myPos.Y) + 4) or math.max(myPos.Y, p.Y, 255)
+        return Vector3.new(p.X, y, p.Z)
+    end
+    return p + Vector3.new(0, 3, 0)
+end
+
+local function buildFieldPoints(refPos)
+    local pts = {}
+    local refY = (refPos and refPos.Y) or 250
+
+    local function addUnique(x, z, y)
+        for _, existing in ipairs(pts) do
+            if Vector2.new(existing.X - x, existing.Z - z).Magnitude < 160 then
+                return
+            end
+        end
+        table.insert(pts, Vector3.new(x, y or refY, z))
+    end
+
+    local atlasEntry = nil
+    if okAtlas and type(floorAtlas) == "table" then
+        local wpFolder = workspace:FindFirstChild("Waypoints")
+        local sampleWp = wpFolder and wpFolder:FindFirstChild("1")
+        local samplePos = sampleWp and posOf(sampleWp)
+        for k, v in pairs(floorAtlas) do
+            if type(k) == "number" and type(v) == "table" then
+                if samplePos and type(v.map) == "table" and type(v.map.waypoints) == "table" and v.map.waypoints[1] then
+                    local wx, wz = v.map.waypoints[1][1], v.map.waypoints[1][2]
+                    if (Vector2.new(samplePos.X, samplePos.Z) - Vector2.new(wx, wz)).Magnitude < 50 then
+                        atlasEntry = v
+                        break
+                    end
+                elseif not atlasEntry then
+                    atlasEntry = v
+                end
+            end
+        end
+    end
+
+    local function isTownXZ(x, z)
+        if atlasEntry and type(atlasEntry.town) == "table" then
+            local t = atlasEntry.town
+            local dx, dz = x - t.x, z - t.z
+            return (dx * dx + dz * dz) <= (t.r * t.r)
+        end
+        return false
+    end
+
+    if atlasEntry and type(atlasEntry.map) == "table" and type(atlasEntry.map.waypoints) == "table" then
+        for _, wp in pairs(atlasEntry.map.waypoints) do
+            if type(wp) == "table" and wp[1] and wp[2] and not isTownXZ(wp[1], wp[2]) then
+                addUnique(wp[1], wp[2], refY)
+            end
+        end
+    end
+
+    local wpFolder = workspace:FindFirstChild("Waypoints")
+    if wpFolder then
+        for _, w in ipairs(wpFolder:GetChildren()) do
+            local p = posOf(w)
+            if p and not isTownXZ(p.X, p.Z) then
+                addUnique(p.X, p.Z, p.Y)
+            end
+        end
+    end
+
+    if atlasEntry and type(atlasEntry.map) == "table" and type(atlasEntry.map.labels) == "table" then
+        for _, lbl in ipairs(atlasEntry.map.labels) do
+            if type(lbl) == "table" and lbl[2] and lbl[3] and not isTownXZ(lbl[2], lbl[3]) then
+                addUnique(lbl[2], lbl[3], refY)
+            end
+        end
+    end
+
+    if atlasEntry and type(atlasEntry.districts) == "table" then
+        for _, d in ipairs(atlasEntry.districts) do
+            if d.side == "fields" and type(d.box) == "table" then
+                local cx = (d.box[1] + d.box[3]) * 0.5
+                local cz = (d.box[2] + d.box[4]) * 0.5
+                if not isTownXZ(cx, cz) then
+                    addUnique(cx, cz, refY)
+                end
+            end
+        end
+    end
+
+    if atlasEntry and type(atlasEntry.map) == "table" and type(atlasEntry.map.bounds) == "table" and #pts > 0 then
+        local b = atlasEntry.map.bounds
+        local minX, maxX = math.min(b[1], b[2]), math.max(b[1], b[2])
+        local minZ, maxZ = math.min(b[3], b[4]), math.max(b[3], b[4])
+        local seedCount = #pts
+        for x = minX + 350, maxX - 350, 520 do
+            for z = minZ + 350, maxZ - 350, 520 do
+                if not isTownXZ(x, z) then
+                    local nearField = false
+                    for i = 1, seedCount do
+                        if Vector2.new(pts[i].X - x, pts[i].Z - z).Magnitude <= 1100 then
+                            nearField = true
+                            break
+                        end
+                    end
+                    if nearField then
+                        addUnique(x, z, refY)
+                    end
+                end
+            end
+        end
+    end
+
+    if refPos then
+        table.sort(pts, function(a, b)
+            return Vector2.new(a.X - refPos.X, a.Z - refPos.Z).Magnitude
+                < Vector2.new(b.X - refPos.X, b.Z - refPos.Z).Magnitude
+        end)
+    end
+
+    return pts
+end
+
+local function mobAlive(m)
+    if not (m and m.Parent) then return false end
+    local hum = m:FindFirstChildOfClass("Humanoid")
+    return hum ~= nil and hum.Health > 0 and rootOf(m) ~= nil
+end
+
+local function mobMatchesTarget(m, wantName)
+    if not (m and m:IsA("Model") and mobAlive(m)) then return false, false end
+    if not wantName or wantName == "" then return true, true end
+    local mCfg = m:FindFirstChild("Config")
+    local ent = mCfg and mCfg:FindFirstChild("Entity")
+    if ent and ent:IsA("StringValue") then
+        local eLow = ent.Value:lower()
+        local wLow = wantName:lower()
+        if eLow == wLow then return true, true end
+        if eLow:find(wLow, 1, true) then return true, false end
+    end
+    return false, false
+end
+
+local function mobAttackRange(m)
+    local mCfg = m and m:FindFirstChild("Config")
+    local ar = mCfg and mCfg:FindFirstChild("AttackRange")
+    if ar and ar:IsA("ValueBase") and tonumber(ar.Value) then
+        return tonumber(ar.Value)
+    end
+    return 10
+end
+
+local function measureMob(m)
+    local rp = rootOf(m)
+    local ok, cf, sz = pcall(m.GetBoundingBox, m)
+    if ok and typeof(cf) == "CFrame" and typeof(sz) == "Vector3" and sz.Y > 1 then
+        local height = math.clamp(sz.Y, 3, 40)
+        local bottomY = cf.Position.Y - (sz.Y * 0.5)
+        local footOffset = rp and math.clamp(rp.Position.Y - bottomY, 1, 30) or (height * 0.5)
+        return height, footOffset
+    end
+    return 6, 3
+end
+
+local function pickMob(myPos, wantName)
+    local folder = workspace:FindFirstChild("Mobs")
+    if not folder then return nil end
+
+    local alivePositions = {}
+    for _, m in folder:GetChildren() do
+        if mobAlive(m) then
+            local rp = rootOf(m)
+            if rp then alivePositions[m] = rp.Position end
+        end
+    end
+
+    local exactBest, exactScore = nil, math.huge
+    local fuzzyBest, fuzzyScore = nil, math.huge
+
+    for m, pos in pairs(alivePositions) do
+        local matched, exact = mobMatchesTarget(m, wantName)
+        if matched then
+            local d = (pos - myPos).Magnitude
+            local crowd = 0
+            for om, opos in pairs(alivePositions) do
+                if om ~= m and (opos - pos).Magnitude <= 20 then
+                    crowd += 1
+                end
+            end
+            local score = d + crowd * 25
+            if exact then
+                if score < exactScore then exactBest, exactScore = m, score end
+            else
+                if score < fuzzyScore then fuzzyBest, fuzzyScore = m, score end
+            end
+        end
+    end
+
+    return exactBest or fuzzyBest
+end
+
+local function findDoorPrompt(refPos, keyword, maxDist)
+    local inter = workspace:FindFirstChild("Interactions")
+    if not inter or not refPos then return nil, nil end
+    local bestPrompt, bestPos, bestDist = nil, nil, maxDist or 60
+    local kw = keyword:lower()
+    for _, item in ipairs(inter:GetChildren()) do
+        for _, d in ipairs(item:GetDescendants()) do
+            if d:IsA("ProximityPrompt") and d.Enabled then
+                local txt = (d.ObjectText .. " " .. d.ActionText):lower()
+                if txt:find(kw, 1, true) then
+                    local par = d.Parent
+                    local p = (par and par:IsA("BasePart") and par.Position)
+                        or (par and par:IsA("Attachment") and par.WorldPosition)
+                        or posOf(item)
+                    if p then
+                        local dist = (p - refPos).Magnitude
+                        if dist < bestDist then
+                            bestPrompt, bestPos, bestDist = d, p, dist
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return bestPrompt, bestPos
+end
+
+local function triggerPrompt(prompt)
+    if not (prompt and prompt:IsA("ProximityPrompt")) then return false end
+    if type(fireproximityprompt) == "function" then
+        local ok = pcall(fireproximityprompt, prompt)
+        if ok then return true end
+    end
+    task.spawn(function()
+        pcall(function()
+            prompt:InputHoldBegin()
+            task.wait(math.max(prompt.HoldDuration or 0, 0.1))
+            prompt:InputHoldEnd()
+        end)
+    end)
+    return true
+end
+
+local function attemptDoor(prompt, mode, myRp, doorAnchorPos)
+    if st.doorBusy then return end
+    st.doorBusy = true
+    st.doorSettleAt = 0
+    st.lastDoorAt = os.clock()
+
+    local label = prompt.ObjectText ~= "" and prompt.ObjectText or "Door"
+    local beforePos = myRp.Position
+    say((mode == "enter" and "Entering: " or "Exiting: ") .. label, true)
+
+    task.spawn(function()
+        triggerPrompt(prompt)
+        local moved = false
+        for _ = 1, 30 do
+            task.wait(0.1)
+            if not st.alive then
+                st.doorBusy = false
+                return
+            end
+            local curCh = lp.Character
+            local curRp = curCh and curCh:FindFirstChild("HumanoidRootPart")
+            if curRp and (curRp.Position - beforePos).Magnitude >= 80 then
+                moved = true
+                break
+            end
+        end
+
+        if moved then
+            if mode == "enter" then
+                st.doorEntered = true
+                st.lastEnteredDoorPos = doorAnchorPos or beforePos
+                st.doorAttempts = 0
+                st.exitAttempts = 0
+                st.mob = nil
+                st.mobAnchorPos = nil
+                st.lastHoldPos = nil
+                st.remotePos = nil
+                st.mobWaitUntil = os.clock() + 1.8
+                st.nav.mode = "SELECT"
+                st.nav.target = nil
+                table.clear(st.nav.probePoints)
+                say("Entered: " .. label, true)
+            else
+                st.doorEntered = false
+                st.lastEnteredDoorPos = nil
+                st.doorAttempts = 0
+                st.exitAttempts = 0
+                st.doorScanStart = 0
+                st.nav.mode = "SELECT"
+                st.nav.target = nil
+                say("Exited interior", true)
+            end
+        else
+            if mode == "enter" then
+                st.doorAttempts += 1
+                if st.doorAttempts >= 3 then
+                    if st.nav.target then
+                        st.nav.cooldowns[st.nav.target.id] = os.clock() + 45
+                    end
+                    st.nav.mode = "SELECT"
+                    st.nav.target = nil
+                    say("Door enter failed (3 tries)", false)
+                else
+                    say("Retrying door (" .. st.doorAttempts .. "/3)", false)
+                end
+            else
+                st.exitAttempts += 1
+                if st.exitAttempts >= 3 then
+                    say("Door exit failed (3 tries)", false)
+                end
+            end
+        end
+
+        st.lastDoorAt = os.clock()
+        st.doorBusy = false
+    end)
+end
+
+local function buildLocalProbes(anchor)
+    local pts = {}
+    if typeof(anchor) ~= "Vector3" then return pts end
+    for _, radius in ipairs({ 45, 95 }) do
+        for i = 0, 3 do
+            local ang = i * (math.pi / 2)
+            table.insert(pts, Vector3.new(
+                anchor.X + math.cos(ang) * radius,
+                anchor.Y,
+                anchor.Z + math.sin(ang) * radius
+            ))
+        end
+    end
+    return pts
+end
+
+local function resetDiscovery()
+    st.mob = nil
+    st.mobHeight = 6
+    st.mobFootOffset = 3
+    st.mobAnchorPos = nil
+    st.lastHoldPos = nil
+    st.parryFacePos = nil
+    st.parryFaceUntil = 0
+    st.remotePos = nil
+    st.remoteTried = false
+    st.lastKillPos = nil
+    st.respawnWaitUntil = 0
+    st.doorScanStart = 0
+    st.doorSettleAt = 0
+    st.inRangeAt = 0
+    st.holdUntil = 0
+    st.lastQuery = 0
+    st.evadeUntil = 0
+    table.clear(st.handledBossFx)
+    st.nav.mode = "SELECT"
+    st.nav.target = nil
+    st.nav.committedAt = 0
+    st.nav.dwellStart = 0
+    st.nav.anchorPos = nil
+    table.clear(st.nav.probePoints)
+    table.clear(st.nav.fieldPoints)
+    table.clear(st.nav.cooldowns)
+end
+
+local function gatherCandidates(step, myPos, now)
+    local cands = {}
+    local function addCand(c)
+        local exp = st.nav.cooldowns[c.id]
+        if exp and now < exp then return end
+        for _, existing in ipairs(cands) do
+            if existing.kind == c.kind and Vector2.new(existing.pos.X - c.pos.X, existing.pos.Z - c.pos.Z).Magnitude < 30 then
+                if c.priority < existing.priority then
+                    existing.priority = c.priority
+                    existing.source = c.source
+                    existing.needsGroundY = c.needsGroundY
+                end
+                return
+            end
+        end
+        table.insert(cands, c)
+    end
+
+    local findPos = getQuestFindPos()
+    if findPos and not st.doorEntered then
+        addCand({
+            id = "portal_find",
+            kind = "PORTAL",
+            source = "quest_portal",
+            priority = 1,
+            pos = findPos,
+            dwell = cfg.dwellDefault,
+        })
+    end
+
+    local saved = getSavedSpots(step.target)
+    for i, sp in ipairs(saved) do
+        if sp.doorPos and not st.doorEntered then
+            addCand({
+                id = "portal_saved_" .. i,
+                kind = "PORTAL",
+                source = "saved_portal",
+                priority = 2,
+                pos = sp.doorPos,
+                dwell = cfg.dwellValidated,
+            })
+        else
+            local dist = (sp.pos - myPos).Magnitude
+            if (not st.doorEntered) or dist < 350 then
+                addCand({
+                    id = "saved_" .. i .. "_" .. math.floor(sp.pos.X) .. "_" .. math.floor(sp.pos.Z),
+                    kind = "SPOT",
+                    source = "saved",
+                    priority = 2,
+                    pos = sp.pos,
+                    spotRef = sp.entry,
+                    dwell = cfg.dwellValidated,
+                })
+            end
+        end
+    end
+
+    local related = getRelatedQuestSpots(step.target)
+    for i, sp in ipairs(related) do
+        if (not st.doorEntered) or (sp.pos - myPos).Magnitude < 350 then
+            addCand({
+                id = "related_" .. i .. "_" .. math.floor(sp.pos.X) .. "_" .. math.floor(sp.pos.Z),
+                kind = "SPOT",
+                source = "related_quest",
+                priority = 3,
+                pos = sp.pos,
+                dwell = cfg.dwellDefault,
+            })
+            st.nav.anchorPos = st.nav.anchorPos or sp.pos
+        end
+    end
+
+    local compassPos = getCompassTarget()
+    if compassPos then
+        local isGiver = q.giverPos and (compassPos - q.giverPos).Magnitude < 18
+        if not isGiver and ((not st.doorEntered) or (compassPos - myPos).Magnitude < 350) then
+            addCand({
+                id = "compass_" .. math.floor(compassPos.X / 25) .. "_" .. math.floor(compassPos.Z / 25),
+                kind = "SPOT",
+                source = "compass",
+                priority = 3,
+                pos = compassPos,
+                dwell = cfg.dwellDefault,
+            })
+            st.nav.anchorPos = st.nav.anchorPos or compassPos
+        end
+    end
+
+    if st.remotePos then
+        if (not st.doorEntered) or (st.remotePos - myPos).Magnitude < 350 then
+            addCand({
+                id = "remote_" .. math.floor(st.remotePos.X / 25) .. "_" .. math.floor(st.remotePos.Z / 25),
+                kind = "SPOT",
+                source = "remote",
+                priority = 4,
+                pos = st.remotePos,
+                dwell = cfg.dwellDefault,
+            })
+            st.nav.anchorPos = st.nav.anchorPos or st.remotePos
+        end
+    end
+
+    local anchor = st.nav.anchorPos
+        or (st.doorEntered and myPos)
+        or (saved[1] and saved[1].pos)
+        or (related[1] and related[1].pos)
+        or findPos
+    if anchor and #cands == 0 then
+        if #st.nav.probePoints == 0 then
+            st.nav.probePoints = buildLocalProbes(anchor)
+        end
+        for i, pp in ipairs(st.nav.probePoints) do
+            addCand({
+                id = "probe_" .. i,
+                kind = "SPOT",
+                source = "local_probe",
+                priority = 5,
+                pos = pp,
+                needsGroundY = not st.doorEntered,
+                dwell = 2.0,
+            })
+        end
+    end
+
+    if not st.doorEntered and #cands == 0 then
+        if #st.nav.fieldPoints == 0 then
+            st.nav.fieldPoints = buildFieldPoints(myPos)
+        end
+        for i, fp in ipairs(st.nav.fieldPoints) do
+            addCand({
+                id = "field_" .. i,
+                kind = "SPOT",
+                source = "field_zone",
+                priority = 6,
+                pos = fp,
+                needsGroundY = true,
+                dwell = cfg.dwellDefault,
+            })
+        end
+    end
+
+    if #cands == 0 and next(st.nav.cooldowns) ~= nil then
+        table.clear(st.nav.cooldowns)
+        return gatherCandidates(step, myPos, now)
+    end
+
+    table.sort(cands, function(a, b)
+        if a.priority ~= b.priority then return a.priority < b.priority end
+        return Vector2.new(a.pos.X - myPos.X, a.pos.Z - myPos.Z).Magnitude
+            < Vector2.new(b.pos.X - myPos.X, b.pos.Z - myPos.Z).Magnitude
+    end)
+
+    return cands
+end
+
+local function curStep()
+    local list = #q.order > 0 and q.order or q.arrival
+    for _, name in list do
+        local s = q.steps[name]
+        if s and not s.done then return s end
+    end
+    return nil
+end
+
+local function hookMobsFolder(folder)
+    if not folder then return end
+    table.insert(st.conns, folder.ChildAdded:Connect(function(child)
+        if not (st.alive and q.active and q.ready) then return end
+        local step = curStep()
+        if not (step and step.kind == "Kill" and step.target) then return end
+        task.defer(function()
+            if not (st.alive and child and child.Parent) then return end
+            for _ = 1, 10 do
+                if mobMatchesTarget(child, step.target) then
+                    local rp = rootOf(child)
+                    if rp then
+                        recordMobSpawn(step.target, rp.Position, st.doorEntered and st.lastEnteredDoorPos or nil)
+                        if not mobAlive(st.mob) then
+                            st.mob = child
+                            st.mobHeight, st.mobFootOffset = measureMob(child)
+                            st.mobAnchorPos = rp.Position
+                            st.lastHoldPos = nil
+                            st.inRangeAt = 0
+                            st.holdUntil = 0
+                            st.nav.mode = "SELECT"
+                            st.nav.target = nil
+                        end
+                    end
+                    return
+                end
+                task.wait(0.08)
+            end
+        end)
+    end))
+end
+
+local function resetQ()
+    q.active = false
+    q.ready = false
+    q.guided = true
+    q.key = ""
+    q.batchClosed = true
+    table.clear(q.order)
+    table.clear(q.arrival)
+    table.clear(q.steps)
+    q.giverPos = nil
+    st.lastStepTask = nil
+    st.travelTargetId = nil
+    st.doorEntered = false
+    st.lastEnteredDoorPos = nil
+    st.doorAttempts = 0
+    st.exitAttempts = 0
+    st.mobWaitUntil = 0
+    resetDiscovery()
+end
+
+local function syncFromUI()
+    local root = pgui:FindFirstChild("QuestUI_Root")
+    local trk = root and root:FindFirstChild("Tracker")
+    local content = trk and trk:FindFirstChild("Content")
+    local objs = content and content:FindFirstChild("Objectives")
+    if objs then
+        for _, row in ipairs(objs:GetChildren()) do
+            local tLbl = row:FindFirstChild("Task")
+            local cLbl = row:FindFirstChild("Count")
+            if tLbl and tLbl:IsA("TextLabel") and tLbl.Text ~= "" then
+                local name = tLbl.Text
+                local s = q.steps[name]
+                if not s then
+                    s = { task = name, kind = "Other", current = 0, amount = 1, done = false }
+                    q.steps[name] = s
+                    table.insert(q.arrival, name)
+                end
+                if cLbl and cLbl:IsA("TextLabel") then
+                    local c, t = string.match(cLbl.Text, "^%s*(%d+)%s*/%s*(%d+)%s*$")
+                    if c and t then
+                        s.current = tonumber(c) or s.current
+                        local total = tonumber(t)
+                        if total and total > 0 then s.amount = total end
+                        if s.amount > 0 and s.current >= s.amount then
+                            s.done = true
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function fetchDesc(key)
+    if not (guideRem and guideRem:IsA("RemoteFunction")) then
+        syncFromUI()
+        q.ready = true
+        return
+    end
+    q.tok += 1
+    local tok = q.tok
+    task.spawn(function()
+        local desc = nil
+        for i = 1, 3 do
+            local ok, res = pcall(guideRem.InvokeServer, guideRem, "Describe", key)
+            if ok and type(res) == "table" then
+                desc = res
+                break
+            end
+            if tok ~= q.tok or not st.alive then return end
+            task.wait(i * 0.4)
+        end
+        if tok ~= q.tok or not st.alive then return end
+        if type(desc) == "table" then
+            q.guided = (desc.guided ~= false)
+            if type(desc.giver) == "table" and typeof(desc.giver.position) == "Vector3" then
+                q.giverPos = desc.giver.position
+                st.giverCache[key] = desc.giver.position
+            end
+            if type(desc.order) == "table" then
+                table.clear(q.order)
+                for _, t in desc.order do
+                    if type(t) == "string" then table.insert(q.order, t) end
+                end
+            end
+            if type(desc.steps) == "table" then
+                for name, info in desc.steps do
+                    if type(name) == "string" and type(info) == "table" then
+                        local s = q.steps[name]
+                        if not s then
+                            s = { task = name, kind = "Other", current = 0, amount = 1, done = false }
+                            q.steps[name] = s
+                            table.insert(q.arrival, name)
+                        end
+                        s.kind = tostring(info.kind or "Other")
+                        s.target = type(info.target) == "string" and info.target or nil
+                        s.rangeTo = type(info.rangeTo) == "string" and info.rangeTo or nil
+                        if type(info.amount) == "number" and info.amount > 0 then s.amount = info.amount end
+                        if typeof(info.position) == "Vector3" then s.position = info.position end
+                        if type(info.reach) == "number" then s.reach = info.reach end
+                    end
+                end
+            end
+        end
+        syncFromUI()
+        q.active = true
+        q.ready = true
+    end)
+end
+
+local function clickBtn(btn)
+    if type(firesignal) == "function" then
+        if pcall(firesignal, btn.Activated) then return end
+    end
+    if type(getconnections) == "function" then
+        for _, c in getconnections(btn.Activated) do
+            if type(c.Fire) == "function" then
+                pcall(c.Fire, c)
+            elseif c.Function then
+                task.spawn(c.Function)
+            end
+        end
+    end
+end
+
+local function acceptDlg(now)
+    if now - st.lastAccept < 0.55 then return end
+    local root = pgui:FindFirstChild("QuestUI_Root")
+    local dlg = root and root:FindFirstChild("Dialogue")
+    if dlg and dlg.Visible then
+        local content = dlg:FindFirstChild("Content")
+        local actions = content and content:FindFirstChild("Actions")
+        if actions then
+            for _, ch in actions:GetChildren() do
+                if ch:IsA("GuiButton") then
+                    local lbl = ch:FindFirstChild("Label")
+                    if lbl and lbl:IsA("TextLabel") and lbl.Text:lower() == "accept" then
+                        st.lastAccept = now
+                        clickBtn(ch)
+                        return
+                    end
+                end
+            end
+        end
+    end
+    local qs = pgui:FindFirstChild("QStuff")
+    local qd = qs and qs:FindFirstChild("QDialogue")
+    local yes = qd and qd.Visible and qd:FindFirstChild("Yes")
+    if yes and yes:IsA("GuiButton") then
+        st.lastAccept = now
+        clickBtn(yes)
+    end
+end
+
+local function getBinds()
+    local cli = pgui:FindFirstChild("CLIENT")
+    if not cli then
+        local act = pgui:FindFirstChild("ClientActor")
+        cli = act and act:FindFirstChild("CLIENT") or nil
+    end
+    local b = cli and cli:FindFirstChild("Bindables") or nil
+    if not b then return nil, nil end
+    return b:FindFirstChild("InputBindableFunction"), b:FindFirstChild("ConfigQueryFunction")
+end
+
+local function cacheGiverPositions()
+    if st.cachingGivers or not (guideRem and guideRem:IsA("RemoteFunction")) then return end
+    st.cachingGivers = true
+    task.spawn(function()
+        local ids, seen = {}, {}
+        for _, fname in ipairs({ "QuestGivers", "Interactions" }) do
+            local f = workspace:FindFirstChild(fname)
+            if f then
+                for _, g in ipairs(f:GetChildren()) do
+                    local idVal = g:FindFirstChild("ID")
+                    if idVal and idVal:IsA("StringValue") and idVal.Value ~= "" then
+                        local gid = idVal.Value
+                        local p = posOf(g)
+                        if p then st.giverCache[gid] = p end
+                        if not seen[gid] and not st.giverCache[gid] then
+                            seen[gid] = true
+                            table.insert(ids, gid)
+                        end
+                    end
+                end
+            end
+        end
+        for _, gid in ipairs(ids) do
+            if not st.alive then break end
+            if not st.giverCache[gid] then
+                local ok, desc = pcall(guideRem.InvokeServer, guideRem, "Describe", gid)
+                if ok and type(desc) == "table" and type(desc.giver) == "table" and typeof(desc.giver.position) == "Vector3" then
+                    st.giverCache[gid] = desc.giver.position
+                end
+                task.wait(0.08)
+            end
+        end
+        st.cachingGivers = false
+    end)
+end
+
+local function pickGiver(myPos, wantId)
+    local bestPos, bestId, bestDist = nil, nil, math.huge
+    local function scan(folder)
+        if not folder then return end
+        for _, g in folder:GetChildren() do
+            local idVal = g:FindFirstChild("ID")
+            if idVal and idVal:IsA("StringValue") and idVal.Value ~= "" then
+                local gid = idVal.Value
+                if not wantId and st.skipped[gid] then continue end
+                local p = posOf(g) or st.giverCache[gid]
+                if p then
+                    st.giverCache[gid] = p
+                    if wantId then
+                        if gid:lower() == wantId:lower() then
+                            bestPos, bestId, bestDist = p, gid, 0
+                            return
+                        end
+                    else
+                        local d = (p - myPos).Magnitude
+                        if d < bestDist then bestPos, bestId, bestDist = p, gid, d end
+                    end
+                end
+            end
+        end
+    end
+    scan(workspace:FindFirstChild("QuestGivers"))
+    if not bestPos then scan(workspace:FindFirstChild("Interactions")) end
+    if not bestPos and wantId then
+        for gid, p in pairs(st.giverCache) do
+            if gid:lower() == wantId:lower() then
+                return p, gid
+            end
+        end
+    end
+    return bestPos, bestId
+end
+
+local function askGuide(action, arg, now)
+    if not (guideRem and guideRem:IsA("RemoteFunction")) or (now - st.lastQuery) < 2.2 then return end
+    st.lastQuery = now
+    task.spawn(function()
+        local ok, res = pcall(guideRem.InvokeServer, guideRem, action, arg)
+        st.remoteTried = true
+        if ok and type(res) == "table" and typeof(res.position) == "Vector3" then
+            st.remotePos = res.position
+        end
+    end)
+end
+
+local function fillStam()
+    if not cfg.fillStamina then return end
+    local gg = pgui:FindFirstChild("GameGui")
+    local stam = gg and gg:FindFirstChild("Stamina")
+    local stats = lp:FindFirstChild("PlayerStats")
+    local maxS = stats and stats:FindFirstChild("MaxStamina")
+    if stam and maxS and stam.Value < maxS.Value then stam.Value = maxS.Value end
+end
+
+local function setNoclip(char, on)
+    if not char then return end
+    if on and not cfg.noclip then return end
+    for _, p in char:GetDescendants() do
+        if p:IsA("BasePart") then p.CanCollide = not on end
+    end
+end
+
+local function flyTo(myRp, goalPos, lookPos, dt)
+    local delta = goalPos - myRp.Position
+    local dist = delta.Magnitude
+    local step = cfg.speed * math.min(dt, 0.1)
+    local nextPos = dist <= step and goalPos or (myRp.Position + delta.Unit * step)
+    if (lookPos - nextPos).Magnitude > 0.05 then
+        myRp.CFrame = CFrame.lookAt(nextPos, lookPos)
+    else
+        myRp.CFrame = CFrame.new(nextPos)
+    end
+    myRp.AssemblyLinearVelocity = Vector3.zero
+    myRp.AssemblyAngularVelocity = Vector3.zero
+    return (goalPos - nextPos).Magnitude
+end
+
+local function press(iFn, name)
+    task.spawn(pcall, iFn.Invoke, iFn, name, Enum.UserInputState.Begin)
+end
+
+local inputFn, cfgFn = getBinds()
+
+local function canParry(now)
+    if not (cfg.autoParry and combatAct) then return false end
+    if now - st.lastParry < 0.35 then return false end
+    local sNow = workspace:GetServerTimeNow()
+    if sNow < (tonumber(lp:GetAttribute("ParryReadyAt")) or 0) then return false end
+    if lp:GetAttribute("GuardBroken") then return false end
+    if sNow < (tonumber(lp:GetAttribute("PostMotionUntil")) or 0) then return false end
+    return true
+end
+
+local function tryParry(now, facePos)
+    if not canParry(now) then return false end
+    st.lastParry = now
+    if typeof(facePos) == "Vector3" then
+        st.parryFacePos = facePos
+        st.parryFaceUntil = now + 0.16
+    end
+    pcall(combatAct.FireServer, combatAct, "Skill", "Parry")
+    return true
+end
+
+local function tryDash(now)
+    if not (cfg.autoDodge and inputFn and inputFn.Parent) then return false end
+    if now - st.lastDash < 1.25 then return false end
+    st.lastDash = now
+    press(inputFn, "DashButton")
+    return true
+end
+
+local function reactToThreat(kind, remSec, facePos)
+    if not st.alive then return end
+    local now = os.clock()
+    if kind == "parry" and tryParry(now, facePos) then
+        return
+    end
+    if cfg.autoDodge then
+        tryDash(now)
+        st.evadeUntil = math.max(st.evadeUntil, now + math.max(remSec or 0.2, 0.2) + 0.25)
+    end
+end
+
+local function checkBossTelegraphs(myPos)
+    if not (okBossFx and type(bossFx) == "table" and type(bossFx.handles) == "table") then return end
+    local sNow = workspace:GetServerTimeNow()
+    for id, h in pairs(bossFx.handles) do
+        if type(h) == "table" and not h.removed and not h.cancelAt and not h.struckAt then
+            local k = h.kind
+            if (k == "parry" or k == "dodge") and type(h.hitAt) == "number" and not st.handledBossFx[id] then
+                local rem = h.hitAt - sNow
+                if rem > 0 and rem <= 0.22 then
+                    local inZone = true
+                    local facePos = nil
+                    if h.part and h.part:IsA("BasePart") then
+                        local rad = math.max(h.part.Size.X, h.part.Size.Z) * 0.65 + 10
+                        inZone = Vector2.new(myPos.X - h.part.Position.X, myPos.Z - h.part.Position.Z).Magnitude <= rad
+                        facePos = h.part.Position
+                    end
+                    if inZone then
+                        st.handledBossFx[id] = true
+                        reactToThreat(k, rem, facePos)
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function ensureSword(iFn, cFn, c, now)
+    if not iFn or st.equipping or (now - st.lastEquip) < 1.1 then return end
+    if c then
+        st.swordReady = (c.swordequipped == true)
+        if not c.swordequipped and not c.swordaction then
+            st.lastEquip = now
+            press(iFn, "EquipButton")
+        end
+        return
+    end
+    if not cFn then return end
+    st.equipping = true
+    task.spawn(function()
+        local ok, eq = pcall(cFn.Invoke, cFn, "swordequipped")
+        if ok then
+            st.swordReady = (eq == true)
+            if not eq then
+                local okAct, busy = pcall(cFn.Invoke, cFn, "swordaction")
+                if not (okAct and busy) then
+                    st.lastEquip = os.clock()
+                    pcall(iFn.Invoke, iFn, "EquipButton", Enum.UserInputState.Begin)
+                end
+            end
+        end
+        st.equipping = false
+    end)
+end
+
+local function canSwing(c, now)
+    if cfg.hitAndRun and now < st.holdUntil then return false end
+    if not c then
+        return (now - st.lastSwing >= cfg.swingCooldown) and (now - st.lastSkill >= 0.45)
+    end
+    if not c.swordequipped then return false end
+    if c.swordaction or c.slashing or c.candamage or c.usingswordskill or c.usingBlock or c.dashing then
+        return false
+    end
+    if now <= (c.slashDeb or 0) + 0.06 then return false end
+    local sk = _G.SBOSkillKit
+    if sk and sk.casting and sk.casting() then return false end
+    return now - st.lastSwing >= 0.15
+end
+
+local function getEquippedSkills()
+    local sw, seen, hasMode = {}, {}, false
+    local function addSw(name)
+        if type(name) == "string" and name ~= "" and not seen[name] then
+            seen[name] = true
+            table.insert(sw, name)
+        end
+    end
+
+    local stats = lp:FindFirstChild("PlayerStats")
+    local cur = stats and stats:FindFirstChild("CurrentSkill")
+    if cur and cur:IsA("StringValue") and cur.Value ~= "" then
+        addSw(cur.Value)
+    end
+
+    local keys = (okSlots and type(skillSlots) == "table" and type(skillSlots.KEYS) == "table")
+        and skillSlots.KEYS or { "F", "G", "T" }
+
+    for _, k in ipairs(keys) do
+        local val = nil
+        if okSlots and type(skillSlots) == "table" and type(skillSlots.get) == "function" then
+            local ok, v = pcall(skillSlots.get, lp, k)
+            if ok then val = v end
+        else
+            val = lp:GetAttribute("SkillSlot_" .. k)
+        end
+        if type(val) == "string" and val ~= "" and val ~= "none" and val ~= "Parry" then
+            if string.sub(val, 1, 3) == "sw:" then
+                addSw(string.sub(val, 4))
+            elseif val == "ExtraSkill" then
+                hasMode = true
+            end
+        end
+    end
+
+    return sw, hasMode
+end
+
+local function tryCastSkill(iFn, c, now)
+    if not cfg.useSkill then return false end
+    if cfg.hitAndRun and now < st.holdUntil then return false end
+
+    if c then
+        if not c.swordequipped then return false end
+        if now - st.lastSkill < 0.35 then return false end
+        if c.swordaction or c.slashing or c.candamage or c.usingswordskill or c.usingBlock or c.dashing then
+            return false
+        end
+    else
+        if now - st.lastSkill < cfg.skillCooldown or now - st.lastSwing < 0.25 then return false end
+    end
+
+    local sk = _G.SBOSkillKit
+    if sk and sk.casting and sk.casting() then return false end
+
+    local _, hasMode = getEquippedSkills()
+    if cfg.useMode and hasMode and combatAct then
+        if lp:GetAttribute("ExtraSkill") == nil and lp:GetAttribute("ExtraSkillAvailable") ~= nil then
+            local readyAt = tonumber(lp:GetAttribute("ExtraSkillReadyAt")) or 0
+            if readyAt <= workspace:GetServerTimeNow() then
+                st.lastSkill = now
+                pcall(combatAct.FireServer, combatAct, "Skill", "ExtraSkill")
+                return true
+            end
+        end
+    end
+
+    if sk and type(sk.press) == "function" then
+        local sw = getEquippedSkills()
+        local shared = (type(sk.sharedLeft) == "function") and sk.sharedLeft() or 0
+        if type(sk.followLive) == "function" then
+            for _, name in ipairs(sw) do
+                if sk.has and sk.has(name) and sk.cooldownLeft(name) <= 0 and sk.followLive(name) then
+                    st.lastSkill = now
+                    local ok, fired = pcall(sk.press, name)
+                    if ok and fired then return true end
+                end
+            end
+        end
+        if shared <= 0 then
+            for _, name in ipairs(sw) do
+                if sk.has and sk.has(name) and sk.cooldownLeft(name) <= 0 then
+                    st.lastSkill = now
+                    local ok, fired = pcall(sk.press, name)
+                    if ok and fired then return true end
+                end
+            end
+        end
+        return false
+    end
+
+    if iFn then
+        local stats = lp:FindFirstChild("PlayerStats")
+        local cur = stats and stats:FindFirstChild("CurrentSkill")
+        if cur and cur.Value ~= "" then
+            st.lastSkill = now
+            press(iFn, "SkillButton")
+            return true
+        end
+    end
+
+    return false
+end
+
+local function cancelQuest(now)
+    if now - st.lastCancel < 2.5 then return end
+    st.lastCancel = now
+    if questEv then pcall(questEv.FireServer, questEv, "CancelQuest") end
+    resetQ()
+end
+
+local function talk(gid, now, cd, turningIn)
+    if not gid or (now - st.lastTalk) < (cd or 1.6) then return end
+    st.lastTalk = now
+    if turningIn then
+        st.turnInTries[gid] = (st.turnInTries[gid] or 0) + 1
+        if st.turnInTries[gid] > 2 then
+            st.skipped[gid] = true
+            say("Skipping buggy quest: " .. gid, false)
+            cancelQuest(now)
+            return
+        end
+    else
+        st.talkTries[gid] = (st.talkTries[gid] or 0) + 1
+        if not cfg.questId and st.talkTries[gid] > 3 then
+            st.skipped[gid] = true
+            st.travelTargetId = nil
+            return
+        end
+    end
+    if questEv then pcall(questEv.FireServer, questEv, "AssignQuest", gid) end
+end
+
+local function updateStatusLabel()
+    if not ui.statusLbl then return end
+    local txt
+    if not st.alive then
+        txt = "Status: Idle"
+    elseif st.doorBusy then
+        txt = "Status: Using door..."
+    elseif not q.active then
+        if st.travelTargetId then
+            txt = "Status: Traveling to " .. tostring(st.travelTargetId)
+        else
+            txt = "Status: Searching for quest giver..."
+        end
+    elseif not q.ready then
+        txt = "Status: Loading quest " .. tostring(q.key ~= "" and q.key or "...")
+    else
+        local s = curStep()
+        if not s then
+            txt = "Status: Turning in " .. tostring(q.key ~= "" and q.key or "quest")
+        elseif s.kind == "Kill" and st.mob and mobAlive(st.mob) then
+            txt = string.format("Fighting: %s (%d/%d)", tostring(s.target or s.task), s.current or 0, s.amount or 1)
+        else
+            txt = string.format("Objective: %s (%d/%d)", tostring(s.task), s.current or 0, s.amount or 1)
+        end
+    end
+    if txt ~= ui.lastStatusText then
+        ui.lastStatusText = txt
+        ui.statusLbl:SetText(txt)
+    end
+end
+
+local function listFloorQuests()
+    local ids, seen = {}, {}
+    local function addId(gid)
+        if type(gid) == "string" and gid ~= "" and not seen[gid] then
+            seen[gid] = true
+            table.insert(ids, gid)
+        end
+    end
+    for _, fname in ipairs({ "QuestGivers", "Interactions" }) do
+        local f = workspace:FindFirstChild(fname)
+        if f then
+            for _, g in ipairs(f:GetChildren()) do
+                local idVal = g:FindFirstChild("ID")
+                if idVal and idVal:IsA("StringValue") then
+                    addId(idVal.Value)
+                end
+            end
+        end
+    end
+    for gid in pairs(st.giverCache) do
+        addId(gid)
+    end
+    table.sort(ids)
+    table.insert(ids, 1, "Auto (Nearest)")
+    return ids
+end
+
+local function stopAutoQuest(silent)
+    local wasAlive = st.alive
+    st.alive = false
+    for i = #st.conns, 1, -1 do
+        pcall(st.conns[i].Disconnect, st.conns[i])
+        st.conns[i] = nil
+    end
+    setNoclip(lp.Character, false)
+    local ch = lp.Character
+    local myRp = ch and ch:FindFirstChild("HumanoidRootPart")
+    if myRp then
+        pcall(function()
+            myRp.AssemblyLinearVelocity = Vector3.zero
+            myRp.AssemblyAngularVelocity = Vector3.zero
+        end)
+    end
+    st.mob = nil
+    st.mobAnchorPos = nil
+    st.lastHoldPos = nil
+    st.doorBusy = false
+    st.travelTargetId = nil
+    updateStatusLabel()
+    if wasAlive and not silent then
+        say("Stopped", false)
+    end
+end
+
+local function startAutoQuest()
+    if st.alive then return true end
+    if not questEv then
+        questEv = rs:FindFirstChild("QuestEvent")
+    end
+    if not questEv then
+        say("QuestEvent not found in ReplicatedStorage", false)
+        return false
+    end
+
+    st.alive = true
+    st.allSkippedNotified = false
+    st.travelTargetId = nil
+    st.doorBusy = false
+    syncSkippedFromBlacklist(true)
+
+    loadSpots()
+    updateSpotsLabel()
+    hookMobsFolder(workspace:FindFirstChild("Mobs"))
+    table.insert(st.conns, workspace.ChildAdded:Connect(function(ch)
+        if st.alive and ch.Name == "Mobs" then
+            hookMobsFolder(ch)
+        end
+    end))
+    cacheGiverPositions()
+
+    table.insert(st.conns, questEv.OnClientEvent:Connect(function(act, a, b)
+        if not st.alive then return end
+            if act == "AssignTask" and type(a) == "string" then
+                if q.batchClosed then
+                    resetQ()
+                    q.batchClosed = false
+                end
+                if not q.steps[a] then
+                    q.steps[a] = { task = a, kind = "Other", current = 0, amount = 1, done = false }
+                    table.insert(q.arrival, a)
+                end
+                q.active = true
+            elseif act == "ChangeAmount" and type(a) == "string" and type(b) == "string" then
+                local s = q.steps[b]
+                if not s then
+                    s = { task = b, kind = "Other", current = 0, amount = 1, done = false }
+                    q.steps[b] = s
+                    table.insert(q.arrival, b)
+                end
+                local c, t = string.match(a, "^%s*(%d+)%s*/%s*(%d+)%s*$")
+                s.current = tonumber(c) or 0
+                if tonumber(t) and tonumber(t) > 0 then s.amount = tonumber(t) end
+                if s.amount > 0 and s.current >= s.amount then s.done = true end
+                q.active = true
+            elseif act == "DoneTask" and type(a) == "string" then
+                local s = q.steps[a]
+                if s then
+                    s.done = true
+                    s.current = s.amount
+                end
+                st.remotePos = nil
+            elseif act == "ListRewards" then
+                q.batchClosed = true
+                q.key = tostring(b or "")
+                q.active = true
+                st.allSkippedNotified = false
+                table.clear(st.talkTries)
+                table.clear(st.turnInTries)
+                fetchDesc(q.key)
+            elseif act == "Done" then
+                resetQ()
+            end
+    end))
+
+    if combatFx and combatFx:IsA("RemoteEvent") then
+        table.insert(st.conns, combatFx.OnClientEvent:Connect(function(kind, src, _, windup)
+            if not (st.alive and kind == "glint" and typeof(src) == "Instance") then return end
+            local ch = lp.Character
+            local myRp = ch and ch:FindFirstChild("HumanoidRootPart")
+            local srcRp = rootOf(src)
+            if not (myRp and srcRp) then return end
+            local threatRange = mobAttackRange(src) + 4
+            local srcPos = (src == st.mob and st.mobAnchorPos) or srcRp.Position
+            if (srcPos - myRp.Position).Magnitude > threatRange then return end
+
+            local dur = math.clamp(tonumber(windup) or 0.45, 0.15, 2.0)
+            local delaySec = math.max(0, dur - 0.16)
+            task.delay(delaySec, function()
+                if not (st.alive and mobAlive(src)) then return end
+                local curCh = lp.Character
+                local curRp = curCh and curCh:FindFirstChild("HumanoidRootPart")
+                local curSrcRp = rootOf(src)
+                if not (curRp and curSrcRp) then return end
+                local curPos = (src == st.mob and st.mobAnchorPos) or curSrcRp.Position
+                if (curPos - curRp.Position).Magnitude > (mobAttackRange(src) + 4) then return end
+                reactToThreat("parry", 0.18, curPos)
+            end)
+        end))
+    end
+
+    do
+        local qg = lp.Character and lp.Character:FindFirstChild("QG")
+        if qg and qg:IsA("StringValue") and qg.Value ~= "" then
+            if st.skipped[qg.Value] then
+                cancelQuest(os.clock())
+            else
+                q.key = qg.Value
+                q.active = true
+                syncFromUI()
+                fetchDesc(qg.Value)
+            end
+        end
+    end
+
+    table.insert(st.conns, run.Heartbeat:Connect(function(dt)
+        if not st.alive then return end
+        local ch = lp.Character
+        local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+        local myRp = ch and ch:FindFirstChild("HumanoidRootPart")
+        if not (hum and hum.Health > 0 and myRp) then return end
+
+        local now = os.clock()
+        if ui.statusLbl and (now - ui.lastStatusTick) >= 0.35 then
+            ui.lastStatusTick = now
+            updateStatusLabel()
+        end
+        fillStam()
+        acceptDlg(now)
+        checkBossTelegraphs(myRp.Position)
+
+        if st.doorBusy then return end
+
+        if not (inputFn and inputFn.Parent) then
+            inputFn, cfgFn = getBinds()
+        end
+
+        setNoclip(ch, true)
+
+        local qgVal = ch:FindFirstChild("QG")
+        local activeId = (qgVal and qgVal:IsA("StringValue") and qgVal.Value ~= "") and qgVal.Value or nil
+        if activeId and st.skipped[activeId] then
+            cancelQuest(now)
+            return
+        end
+
+        local hasActive = q.active or activeId ~= nil
+
+        if not hasActive then
+            local gPos, gid = pickGiver(myRp.Position, cfg.questId)
+            if not gPos then
+                if not st.cachingGivers and not st.allSkippedNotified then
+                    st.allSkippedNotified = true
+                    say("No available quests left on this floor", false)
+                end
+                return
+            end
+            st.allSkippedNotified = false
+            q.giverId = gid
+            if st.travelTargetId ~= gid then
+                st.travelTargetId = gid
+                say("Traveling to: " .. gid, true)
+            end
+            local dist = flyTo(myRp, gPos + Vector3.new(0, 0.5, 4), gPos, dt)
+            if dist <= 6 then talk(gid, now) end
+            return
+        end
+
+        if not q.ready then return end
+
+        if now - st.lastUiSync >= 0.5 then
+            st.lastUiSync = now
+            syncFromUI()
+        end
+
+        local step = curStep()
+        if not step then
+            st.lastStepTask = nil
+            local turnId = cfg.questId or q.giverId or q.key
+            local gPos, gid = pickGiver(myRp.Position, turnId)
+            local target = q.giverPos or gPos
+            if target then
+                if (target - myRp.Position).Magnitude > 400 and st.exitAttempts < 3 then
+                    local exitPrompt, exitPos = findDoorPrompt(myRp.Position, "exit", 250)
+                    if exitPrompt and exitPos then
+                        flyTo(myRp, exitPos + Vector3.new(0, 0.5, 0), exitPos, dt)
+                        local realDist = (myRp.Position - exitPos).Magnitude
+                        local trigDist = math.clamp(
+                            exitPrompt.MaxActivationDistance > 0 and (exitPrompt.MaxActivationDistance - 2) or 4.5,
+                            2,
+                            4.5
+                        )
+                        if realDist <= trigDist then
+                            if st.doorSettleAt == 0 then st.doorSettleAt = now end
+                            if (now - st.doorSettleAt) >= 0.25 and (now - st.lastDoorAt) >= 1.5 then
+                                attemptDoor(exitPrompt, "exit", myRp)
+                            end
+                        else
+                            st.doorSettleAt = 0
+                        end
+                        return
+                    end
+                end
+                local dist = flyTo(myRp, target + Vector3.new(0, 0.5, 4), target, dt)
+                if dist <= 8 then talk(gid or turnId, now, 5, true) end
+            end
+            return
+        end
+
+        if st.lastStepTask ~= step.task then
+            st.lastStepTask = step.task
+            resetDiscovery()
+            say("Objective: " .. step.task, true)
+        end
+
+        if step.kind == "Find" then
+            local pos = step.position or st.remotePos or getCompassTarget()
+            if not pos and step.rangeTo and q.guided then
+                askGuide("ItemPosition", step.rangeTo, now)
+                return
+            end
+            if pos then
+                flyTo(myRp, pos + Vector3.new(0, 1.5, 0), pos, dt)
+            end
+            return
+        end
+
+        if step.kind == "Kill" then
+            if st.mob and not mobAlive(st.mob) then
+                local deadPos = st.mobAnchorPos or (rootOf(st.mob) and rootOf(st.mob).Position)
+                if deadPos then
+                    st.lastKillPos = deadPos
+                    st.respawnWaitUntil = now + cfg.respawnGrace
+                end
+                st.mob = nil
+                st.mobAnchorPos = nil
+                st.lastHoldPos = nil
+                st.inRangeAt = 0
+                st.holdUntil = 0
+            end
+
+            if not st.mob then
+                st.mob = pickMob(myRp.Position, step.target)
+                if st.mob then
+                    st.mobHeight, st.mobFootOffset = measureMob(st.mob)
+                    st.inRangeAt = 0
+                    st.holdUntil = 0
+                    st.lastHoldPos = nil
+                    st.nav.mode = "SELECT"
+                    st.nav.target = nil
+                    local rp = rootOf(st.mob)
+                    if rp then
+                        st.mobAnchorPos = rp.Position
+                        if step.target then
+                            recordMobSpawn(step.target, rp.Position, st.doorEntered and st.lastEnteredDoorPos or nil)
+                        end
+                    end
+                end
+            end
+
+            if not st.mob then
+                if now < st.mobWaitUntil then return end
+
+                local findPos = getQuestFindPos()
+                if findPos and not st.doorEntered and (findPos - myRp.Position).Magnitude > 400 then
+                    if (now - st.lastExitProbe) >= 1.0 then
+                        st.lastExitProbe = now
+                        if findDoorPrompt(myRp.Position, "exit", 250) then
+                            st.doorEntered = true
+                        end
+                    end
+                end
+
+                if st.lastKillPos and now < st.respawnWaitUntil then
+                    flyTo(myRp, st.lastKillPos + Vector3.new(0, 3, 0), st.lastKillPos, dt)
+                    return
+                end
+                st.lastKillPos = nil
+
+                if q.guided and step.target then
+                    askGuide("NearestMob", step.target, now)
+                end
+
+                local cands = gatherCandidates(step, myRp.Position, now)
+                local nav = st.nav
+
+                if nav.target and nav.mode ~= "PORTAL" and #cands > 0 then
+                    local top = cands[1]
+                    if top.priority < nav.target.priority
+                        and (now - nav.committedAt) >= cfg.minCommitTime
+                        and (top.pos - nav.target.pos).Magnitude > 40
+                    then
+                        nav.target = top
+                        nav.committedAt = now
+                        nav.mode = (top.kind == "PORTAL") and "PORTAL" or "TRAVEL"
+                        nav.dwellStart = 0
+                    end
+                end
+
+                if not nav.target then
+                    if #cands == 0 then return end
+                    nav.target = cands[1]
+                    nav.committedAt = now
+                    nav.mode = (nav.target.kind == "PORTAL") and "PORTAL" or "TRAVEL"
+                    nav.dwellStart = 0
+                    st.doorScanStart = 0
+                    st.doorSettleAt = 0
+                end
+
+                local tgt = nav.target
+
+                if nav.mode == "PORTAL" then
+                    local dAnchor = (tgt.pos - myRp.Position).Magnitude
+                    if dAnchor > 20 then
+                        st.doorScanStart = 0
+                        st.doorSettleAt = 0
+                        flyTo(myRp, tgt.pos + Vector3.new(0, 1.5, 0), tgt.pos, dt)
+                        return
+                    end
+
+                    if st.doorScanStart == 0 then st.doorScanStart = now end
+                    local enterPrompt, enterPos = findDoorPrompt(tgt.pos, "enter", 45)
+                    if enterPrompt and enterPos then
+                        flyTo(myRp, enterPos + Vector3.new(0, 0.5, 0), enterPos, dt)
+                        local realDist = (myRp.Position - enterPos).Magnitude
+                        local trigDist = math.clamp(
+                            enterPrompt.MaxActivationDistance > 0 and (enterPrompt.MaxActivationDistance - 2) or 4.5,
+                            2,
+                            4.5
+                        )
+                        if realDist <= trigDist then
+                            if st.doorSettleAt == 0 then st.doorSettleAt = now end
+                            if (now - st.doorSettleAt) >= 0.25 and (now - st.lastDoorAt) >= 1.5 then
+                                attemptDoor(enterPrompt, "enter", myRp, tgt.pos)
+                            end
+                        else
+                            st.doorSettleAt = 0
+                        end
+                        return
+                    end
+
+                    if (now - st.doorScanStart) < 2.5 then return end
+                    nav.anchorPos = nav.anchorPos or tgt.pos
+                    nav.mode = "DWELL"
+                    nav.dwellStart = now
+                    return
+                end
+
+                if nav.mode == "TRAVEL" then
+                    local goalPos = resolveNavGoal(tgt, myRp.Position)
+                    local d = flyTo(myRp, goalPos, goalPos, dt)
+                    if d <= 12 then
+                        nav.mode = "DWELL"
+                        nav.dwellStart = now
+                    end
+                    return
+                end
+
+                if nav.mode == "DWELL" then
+                    local goalPos = resolveNavGoal(tgt, myRp.Position)
+                    flyTo(myRp, goalPos, goalPos, dt)
+                    local dwellGoal = st.doorEntered and cfg.dwellValidated or (tgt.dwell or cfg.dwellDefault)
+                    if (now - nav.dwellStart) >= dwellGoal then
+                        if tgt.source == "saved" and tgt.spotRef then
+                            recordSpotMiss(step.target, tgt.spotRef)
+                        end
+                        if tgt.source == "remote" then
+                            st.remotePos = nil
+                        end
+                        nav.cooldowns[tgt.id] = now + cfg.candidateCooldown
+                        nav.target = nil
+                        nav.mode = "SELECT"
+                    end
+                    return
+                end
+
+                return
+            end
+
+            st.remotePos = nil
+            local tRp = rootOf(st.mob)
+            if not tRp then
+                st.mob = nil
+                st.mobAnchorPos = nil
+                st.lastHoldPos = nil
+                return
+            end
+
+            if not st.lastHoldPos or (tRp.Position - st.lastHoldPos).Magnitude > 1.5 then
+                st.mobAnchorPos = tRp.Position
+            end
+            local anchorPos = st.mobAnchorPos or tRp.Position
+
+            local c = _G.CV4Cfg
+            local casting = _G.SBOSkillKit and _G.SBOSkillKit.casting and _G.SBOSkillKit.casting()
+            local evading = now < st.evadeUntil
+            local holdingSwing = cfg.hitAndRun and (now < st.holdUntil)
+            local wantStrike = (not evading) and ((not cfg.hitAndRun) or holdingSwing or canSwing(c, now))
+
+            local flatBack = Vector3.new(-tRp.CFrame.LookVector.X, 0, -tRp.CFrame.LookVector.Z)
+            if flatBack.Magnitude < 0.05 then flatBack = Vector3.new(0, 0, 1) else flatBack = flatBack.Unit end
+
+            local strikePos
+            if cfg.posMode == "below" then
+                local feetY = anchorPos.Y - (st.mobFootOffset or 3)
+                strikePos = Vector3.new(anchorPos.X, feetY - cfg.belowDepth, anchorPos.Z) + flatBack * cfg.belowOffset
+            elseif cfg.posMode == "above" then
+                local strikeH = math.max(cfg.aboveHeight, st.mobHeight * 0.5 + 3.5)
+                strikePos = anchorPos + Vector3.new(0, strikeH, 0) + flatBack * cfg.aboveBack
+            else
+                strikePos = anchorPos + Vector3.new(0, cfg.heightOff, 0) + flatBack * cfg.backDist
+            end
+
+            local goalPos = strikePos
+            if evading then
+                if cfg.posMode == "below" then
+                    goalPos = strikePos - Vector3.new(0, cfg.evadeExtraDepth, 0)
+                elseif cfg.posMode == "above" then
+                    goalPos = strikePos + Vector3.new(0, cfg.evadeExtraDepth, 0)
+                else
+                    goalPos = strikePos + flatBack * cfg.evadeExtraDepth
+                end
+            elseif cfg.posMode == "above" and cfg.hitAndRun and not wantStrike then
+                local strikeH = math.max(cfg.aboveHeight, st.mobHeight * 0.5 + 3.5)
+                local hoverH = math.max(cfg.safeHeight, strikeH + 7)
+                goalPos = anchorPos + Vector3.new(0, hoverH, 0) + flatBack * cfg.aboveBack
+            end
+
+            local holdPos = nil
+            if cfg.holdMob and not evading and (strikePos - myRp.Position).Magnitude <= (cfg.strikeDist + 2) then
+                local flatFwd = Vector3.new(myRp.CFrame.LookVector.X, 0, myRp.CFrame.LookVector.Z)
+                if flatFwd.Magnitude < 0.05 then flatFwd = Vector3.new(0, 0, -1) else flatFwd = flatFwd.Unit end
+                holdPos = myRp.Position + flatFwd * cfg.holdDist
+            end
+
+            local lookTarget = anchorPos
+            if now < st.parryFaceUntil and st.parryFacePos then
+                lookTarget = st.parryFacePos
+            elseif holdPos then
+                lookTarget = holdPos
+            end
+
+            if not casting then
+                flyTo(myRp, goalPos, lookTarget, dt)
+            elseif cfg.posMode == "above" or cfg.posMode == "below" then
+                local v = myRp.AssemblyLinearVelocity
+                if v.Y < 0 then
+                    myRp.AssemblyLinearVelocity = Vector3.new(v.X, 0, v.Z)
+                end
+            end
+
+            if holdPos then
+                tRp.CFrame = CFrame.new(holdPos, Vector3.new(myRp.Position.X, holdPos.Y, myRp.Position.Z))
+                tRp.AssemblyLinearVelocity = Vector3.zero
+                tRp.AssemblyAngularVelocity = Vector3.zero
+                st.lastHoldPos = holdPos
+            else
+                st.lastHoldPos = nil
+            end
+
+            ensureSword(inputFn, cfgFn, c, now)
+
+            local distToStrike = (strikePos - myRp.Position).Magnitude
+            if wantStrike and not holdingSwing and distToStrike <= cfg.strikeDist then
+                if st.inRangeAt == 0 then st.inRangeAt = now end
+                if now - st.inRangeAt >= cfg.settleTime then
+                    if tryCastSkill(inputFn, c, now) then
+                        if cfg.hitAndRun then st.holdUntil = now + cfg.skillHold end
+                        st.inRangeAt = 0
+                    elseif inputFn and canSwing(c, now) then
+                        st.lastSwing = now
+                        if cfg.hitAndRun then st.holdUntil = now + cfg.strikeHold end
+                        st.inRangeAt = 0
+                        press(inputFn, "AttackButton")
+                    end
+                end
+            elseif not wantStrike or distToStrike > cfg.strikeDist then
+                st.inRangeAt = 0
+            end
+        end
+    end))
+
+    updateStatusLabel()
+    say(cfg.questId and ("Auto Quest: " .. cfg.questId) or "Auto Quest started", true)
+    return true
+end
+
+-- ==============================================================================
+-- [ SYNTAXIS GUI SETUP ]
+-- ==============================================================================
+
+loadSpots()
+cacheGiverPositions()
+
+elevate()
+win = lib:CreateWindow({
+    Title = "Syntaxis",
+    GameName = "SBO:R",
+    Theme = uiState.themeName,
+    Transparency = uiState.transparency,
+    AntiAFK = uiState.antiAfk,
+    ShowLoader = true,
+    LoaderDuration = 2.2,
+    LoaderBlur = true,
+    State = uiState,
+})
+
+local function unload()
+    if ui.unloaded then return end
+    ui.unloaded = true
+    elevate()
+    stopAutoQuest(true)
+    if env._blubbyOff == unload then
+        env._blubbyOff = nil
+    end
+    if win then
+        local w = win
+        win = nil
+        pcall(function() w:Destroy() end)
+    end
+end
+env._blubbyOff = unload
+
+local POS_LABELS = { below = "Below", above = "Above", back = "Back" }
+local POS_KEYS = { Below = "below", Above = "above", Back = "back" }
+
+-- 1. Quest Tab
+do
+    local questTab = win:CreateTab("Quest", "Auto Quest")
+    local catQuest = questTab:CreateCategory("Auto Quest", true, 1)
+
+    ui.statusLbl = catQuest:CreateLabel("Status: Idle")
+
+    ui.autoToggle = catQuest:CreateToggle(
+        "Auto Quest",
+        "Automatically accept, farm, and turn in floor quests",
+        false,
+        function(on)
+            if on then
+                if not startAutoQuest() then
+                    ui.autoToggle:SetValue(false, false)
+                end
+            else
+                stopAutoQuest(false)
+            end
+        end
+    )
+
+    local questList = listFloorQuests()
+    local defaultChoice = (cfg.questId and cfg.questId ~= "") and cfg.questId or "Auto (Nearest)"
+    local foundDefault = false
+    for _, item in ipairs(questList) do
+        if item == defaultChoice then
+            foundDefault = true
+            break
+        end
+    end
+    if not foundDefault and defaultChoice ~= "Auto (Nearest)" then
+        table.insert(questList, defaultChoice)
+    end
+
+    ui.questDrop = catQuest:CreateDropdown(
+        "Target Quest",
+        "Auto picks nearest available quest on this floor",
+        questList,
+        defaultChoice,
+        function(choice)
+            if choice == "Auto (Nearest)" then
+                cfg.questId = nil
+                if ui.questBox then ui.questBox:SetValue("") end
+            else
+                cfg.questId = tostring(choice)
+                if ui.questBox then ui.questBox:SetValue(cfg.questId) end
+            end
+            st.travelTargetId = nil
+            saveCfg()
+        end
+    )
+
+    ui.questBox = catQuest:CreateTextbox(
+        "Custom Quest ID",
+        "Optional exact quest ID override (blank = Auto)",
+        "e.g. Q1.1",
+        cfg.questId or "",
+        function(text)
+            local clean = tostring(text or ""):match("^%s*(.-)%s*$")
+            if clean == "" then
+                cfg.questId = nil
+                if ui.questDrop then ui.questDrop:SetValue("Auto (Nearest)", false) end
+            else
+                cfg.questId = clean
+                if ui.questDrop then ui.questDrop:SetValue(clean, false) end
+            end
+            st.travelTargetId = nil
+            saveCfg()
+        end
+    )
+
+    catQuest:CreateTextbox(
+        "Blacklist IDs",
+        "Comma-separated quest IDs to skip automatically",
+        "Q0.5, Q2.3",
+        blacklistToString(cfg.blacklist),
+        function(text)
+            cfg.blacklist = parseBlacklistString(text)
+            syncSkippedFromBlacklist(false)
+            st.travelTargetId = nil
+            st.allSkippedNotified = false
+            saveCfg()
+            say("Blacklist updated", true)
+        end
+    )
+
+    catQuest:CreateButton(
+        "Refresh Floor Quests",
+        "Rescan quest givers on the current floor",
+        "Refresh",
+        function()
+            cacheGiverPositions()
+            local updated = listFloorQuests()
+            if cfg.questId and cfg.questId ~= "" then
+                local has = false
+                for _, item in ipairs(updated) do
+                    if item == cfg.questId then has = true break end
+                end
+                if not has then table.insert(updated, cfg.questId) end
+            end
+            if ui.questDrop then ui.questDrop:Refresh(updated) end
+            say("Found " .. tostring(#updated - 1) .. " floor quest(s)", true)
+        end
+    )
+
+    catQuest:CreateButton(
+        "Cancel Active Quest",
+        "Cancel your current active quest on the server",
+        "Cancel",
+        function()
+            st.lastCancel = 0
+            cancelQuest(os.clock())
+            updateStatusLabel()
+            say("Active quest canceled", true)
+        end
+    )
+
+    catQuest:CreateButton(
+        "Reset Skipped Quests",
+        "Clear runtime-skipped quests (keeps blacklist)",
+        "Reset",
+        function()
+            syncSkippedFromBlacklist(false)
+            table.clear(st.talkTries)
+            table.clear(st.turnInTries)
+            st.travelTargetId = nil
+            st.allSkippedNotified = false
+            say("Skipped quest list reset", true)
+        end
+    )
+
+    local catUtil = questTab:CreateCategory("Spot Memory & Utility", false, 2)
+
+    ui.spotsLbl = catUtil:CreateLabel("Saved Spots (Floor): 0 mobs (0 spots)")
+    updateSpotsLabel()
+
+    catUtil:CreateToggle(
+        "Notifications",
+        "Show toast notifications for quest & door status",
+        cfg.notify,
+        function(on)
+            cfg.notify = on
+            saveCfg()
+        end
+    )
+
+    catUtil:CreateKeybind(
+        "Menu Keybind",
+        "Keyboard shortcut to toggle the Syntaxis UI",
+        Enum.KeyCode.RightControl,
+        function(_, isPressed)
+            if isPressed and win then
+                win:Toggle()
+            end
+        end
+    )
+
+    catUtil:CreateButton(
+        "Clear Floor Spots",
+        "Delete saved mob & portal spots for this floor",
+        "Clear Floor",
+        function()
+            st.spots[placeKey] = {}
+            writeSpotsFile()
+            resetDiscovery()
+            say("Cleared saved spots for this floor", true)
+        end
+    )
+
+    catUtil:CreateButton(
+        "Clear All Spots",
+        "Wipe all saved spots across every floor",
+        "Clear All",
+        function()
+            table.clear(st.spots)
+            writeSpotsFile()
+            resetDiscovery()
+            say("Cleared all saved spots", true)
+        end
+    )
+end
+
+-- 2. Combat & Positioning Tab
+do
+    local combatTab = win:CreateTab("Combat", "Combat & Positioning")
+
+    local catCombat = combatTab:CreateCategory("Skills & Defense", true, 1)
+
+    catCombat:CreateToggle("Auto Skills", "Cast equipped sword skills when off cooldown", cfg.useSkill, function(on)
+        cfg.useSkill = on
+        saveCfg()
+    end)
+
+    catCombat:CreateToggle("Auto Extra Skill / Mode", "Activate ExtraSkill mode automatically when ready", cfg.useMode, function(on)
+        cfg.useMode = on
+        saveCfg()
+    end)
+
+    catCombat:CreateToggle("Auto Parry", "Parry mob glints and boss parry telegraphs", cfg.autoParry, function(on)
+        cfg.autoParry = on
+        saveCfg()
+    end)
+
+    catCombat:CreateToggle("Auto Dodge", "Dash & evade unparryable or boss attacks", cfg.autoDodge, function(on)
+        cfg.autoDodge = on
+        saveCfg()
+    end)
+
+    catCombat:CreateToggle("Hold Mob", "Anchor and face the target mob in front of you", cfg.holdMob, function(on)
+        cfg.holdMob = on
+        if not on then st.lastHoldPos = nil end
+        saveCfg()
+    end)
+
+    catCombat:CreateToggle("Hit & Run", "Pull back between swings and skills (Above mode)", cfg.hitAndRun, function(on)
+        cfg.hitAndRun = on
+        saveCfg()
+    end)
+
+    catCombat:CreateToggle("Infinite Stamina", "Keep stamina topped off while Auto Quest is active", cfg.fillStamina, function(on)
+        cfg.fillStamina = on
+        saveCfg()
+    end)
+
+    local catPos = combatTab:CreateCategory("Positioning & Movement", true, 2)
+
+    catPos:CreateDropdown(
+        "Position Mode",
+        "Where to position relative to the target mob",
+        { "Below", "Above", "Back" },
+        POS_LABELS[cfg.posMode] or "Below",
+        function(choice)
+            cfg.posMode = POS_KEYS[choice] or "below"
+            saveCfg()
+        end
+    )
+
+    catPos:CreateSlider("Fly Speed", "Travel speed in studs per second", 20, 200, cfg.speed, 5, function(v)
+        cfg.speed = v
+        queueSave()
+    end)
+
+    catPos:CreateToggle("Noclip", "Disable character collision while Auto Quest runs", cfg.noclip, function(on)
+        cfg.noclip = on
+        if not on then
+            setNoclip(lp.Character, false)
+        end
+        saveCfg()
+    end)
+
+    catPos:CreateSlider("Below Depth", "Depth below mob feet in Below mode", 2, 20, cfg.belowDepth, 0.5, function(v)
+        cfg.belowDepth = v
+        queueSave()
+    end)
+
+    catPos:CreateSlider("Below Offset", "Back offset behind mob in Below mode", 0, 10, cfg.belowOffset, 0.5, function(v)
+        cfg.belowOffset = v
+        queueSave()
+    end)
+
+    catPos:CreateSlider("Above Height", "Strike height above mob in Above mode", 3, 25, cfg.aboveHeight, 0.5, function(v)
+        cfg.aboveHeight = v
+        queueSave()
+    end)
+
+    catPos:CreateSlider("Safe Hover Height", "Retreat hover height during Hit & Run", 8, 40, cfg.safeHeight, 1, function(v)
+        cfg.safeHeight = v
+        queueSave()
+    end)
+
+    catPos:CreateSlider("Back Distance", "Distance behind mob in Back mode", 1, 15, cfg.backDist, 0.5, function(v)
+        cfg.backDist = v
+        queueSave()
+    end)
+
+    catPos:CreateSlider("Hold Distance", "Distance in front of you when holding mob", 1, 12, cfg.holdDist, 0.5, function(v)
+        cfg.holdDist = v
+        queueSave()
+    end)
+
+    catPos:CreateSlider("Evade Extra Depth", "Extra offset applied while dodging telegraphs", 4, 30, cfg.evadeExtraDepth, 1, function(v)
+        cfg.evadeExtraDepth = v
+        queueSave()
+    end)
+
+    local catTime = combatTab:CreateCategory("Timings & Search", false, 3)
+
+    catTime:CreateSlider("Strike Distance", "Max distance to strike point before attacking", 1.5, 12, cfg.strikeDist, 0.5, function(v)
+        cfg.strikeDist = v
+        queueSave()
+    end)
+
+    catTime:CreateSlider("Swing Cooldown", "Fallback M1 cooldown when CV4Cfg is absent", 0.15, 2.0, cfg.swingCooldown, 0.05, function(v)
+        cfg.swingCooldown = v
+        queueSave()
+    end)
+
+    catTime:CreateSlider("Skill Cooldown", "Fallback skill cooldown when CV4Cfg is absent", 0.4, 6.0, cfg.skillCooldown, 0.1, function(v)
+        cfg.skillCooldown = v
+        queueSave()
+    end)
+
+    catTime:CreateSlider("Search Dwell Time", "Seconds to wait at each spot before moving on", 1.0, 8.0, cfg.dwellDefault, 0.5, function(v)
+        cfg.dwellDefault = v
+        queueSave()
+    end)
+
+    catTime:CreateSlider("Respawn Grace", "Seconds to wait at last kill spot for respawn", 1.0, 10.0, cfg.respawnGrace, 0.5, function(v)
+        cfg.respawnGrace = v
+        queueSave()
+    end)
+end
+
+-- 3. Settings Tab (18 Themes, Transparency, Built-in Anti-AFK)
+win:CreateSettingsTab("Settings", "Settings", {
+    OnThemeSelected = function(themeName)
+        uiState.themeName = themeName
+        saveCfg()
+    end,
+    OnTransparencyChanged = function(percent)
+        uiState.transparency = percent
+        queueSave()
+    end,
+    OnAntiAFKChanged = function(enabled)
+        uiState.antiAfk = enabled == true
+        saveCfg()
+    end,
+})
+
+if win.ScreenGui then
+    win.ScreenGui.Destroying:Connect(unload)
+    win.ScreenGui.AncestryChanged:Connect(function(_, parent)
+        if not parent then unload() end
+    end)
+end
+
+win:Initialize()
