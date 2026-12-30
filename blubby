@@ -18,6 +18,9 @@ for _, k in ipairs({ "_blubbyOff", "_aqOff" }) do
         env[k] = nil
     end
 end
+if type(env.SBOFarm) == "table" and type(env.SBOFarm.destroy) == "function" then
+    pcall(env.SBOFarm.destroy)
+end
 
 local lastErr = {}
 local function bark(tag, msg)
@@ -173,8 +176,12 @@ local cfg = {
     settleTime = 0.12,
     strikeHold = 0.45,
     skillHold = 0.75,
+    farmMode = "mob",
+    farmMobTargets = {},
+    farmBossTargets = {},
     dwellDefault = 2.5,
     dwellValidated = 4.0,
+    dwellBoss = 6.0,
     respawnGrace = 3.5,
     minCommitTime = 2.5,
     candidateCooldown = 120,
@@ -240,7 +247,11 @@ local function buildCfgPayload()
         heightOff = cfg.heightOff,
         speed = cfg.speed,
         strikeDist = cfg.strikeDist,
+        farmMode = cfg.farmMode,
+        farmMobTargets = cfg.farmMobTargets,
+        farmBossTargets = cfg.farmBossTargets,
         dwellDefault = cfg.dwellDefault,
+        dwellBoss = cfg.dwellBoss,
         respawnGrace = cfg.respawnGrace,
         noclip = cfg.noclip == true,
     }
@@ -299,6 +310,25 @@ local function loadCfg()
     if d.posMode == "below" or d.posMode == "above" or d.posMode == "back" then
         cfg.posMode = d.posMode
     end
+    if d.farmMode == "mob" or d.farmMode == "boss" or d.farmMode == "any" then
+        cfg.farmMode = d.farmMode
+    end
+    if type(d.farmMobTargets) == "table" then
+        cfg.farmMobTargets = {}
+        for _, v in ipairs(d.farmMobTargets) do
+            if type(v) == "string" and v ~= "" then
+                table.insert(cfg.farmMobTargets, v)
+            end
+        end
+    end
+    if type(d.farmBossTargets) == "table" then
+        cfg.farmBossTargets = {}
+        for _, v in ipairs(d.farmBossTargets) do
+            if type(v) == "string" and v ~= "" then
+                table.insert(cfg.farmBossTargets, v)
+            end
+        end
+    end
 
     local boolKeys = {
         "useSkill", "useMode", "autoParry", "autoDodge", "hitAndRun", "noclip"
@@ -311,7 +341,7 @@ local function loadCfg()
         "evadeExtraDepth", "skillCooldown", "swingCooldown",
         "belowDepth", "belowOffset", "safeHeight", "aboveHeight",
         "aboveBack", "backDist", "heightOff", "speed", "strikeDist",
-        "dwellDefault", "respawnGrace"
+        "dwellDefault", "dwellBoss", "respawnGrace"
     }
     for _, k in ipairs(numKeys) do
         if type(d[k]) == "number" then cfg[k] = d[k] end
@@ -324,12 +354,20 @@ local win = nil
 local ui = {
     unloaded = false,
     statusLbl = nil,
+    farmStatusLbl = nil,
     spotsLbl = nil,
     autoToggle = nil,
+    farmToggle = nil,
     questDrop = nil,
     questBox = nil,
+    mobMulti = nil,
+    bossMulti = nil,
+    mobItems = {},
+    bossItems = {},
     lastStatusText = "",
     lastStatusTick = 0,
+    lastFarmStatusText = "",
+    lastFarmStatusTick = 0,
 }
 
 local function say(txt, ok)
@@ -438,6 +476,27 @@ local q = {
 }
 
 local placeKey = tostring(game.PlaceId)
+
+local farm = {
+    running = false,
+    mob = nil,
+    mobHeight = 6,
+    mobFootOffset = 3,
+    inRangeAt = 0,
+    lastQuery = 0,
+    remotePos = nil,
+    lastKillPos = nil,
+    respawnWaitUntil = 0,
+    stateText = "Idle",
+    nav = {
+        mode = "SELECT",
+        target = nil,
+        dwellStart = 0,
+        fieldPoints = {},
+        cooldowns = {},
+    },
+    conns = {},
+}
 
 local function updateSpotsLabel()
     if not ui.spotsLbl then return end
@@ -1543,7 +1602,7 @@ local function tryDash(now)
 end
 
 local function reactToThreat(kind, remSec, facePos)
-    if not st.alive then return end
+    if not (st.alive or farm.running) then return end
     local now = os.clock()
     if kind == "parry" and tryParry(now, facePos) then
         return
@@ -1616,7 +1675,7 @@ local function ensureSword(iFn, cFn, c, now)
 end
 
 local function canSwing(c, now)
-    if cfg.hitAndRun and now < st.holdUntil then return false end
+    if st.alive and cfg.hitAndRun and now < st.holdUntil then return false end
     if not c then
         return (now - st.lastSwing >= cfg.swingCooldown) and (now - st.lastSkill >= 0.45)
     end
@@ -1670,7 +1729,7 @@ end
 
 local function tryCastSkill(iFn, c, now)
     if not cfg.useSkill then return false end
-    if cfg.hitAndRun and now < st.holdUntil then return false end
+    if st.alive and cfg.hitAndRun and now < st.holdUntil then return false end
 
     if c then
         if not c.swordequipped then return false end
@@ -1821,6 +1880,536 @@ local function listFloorQuests()
     return ids
 end
 
+local function entityNameOf(m)
+    local mCfg = m and m:FindFirstChild("Config")
+    local ent = mCfg and mCfg:FindFirstChild("Entity")
+    if ent and ent:IsA("StringValue") and ent.Value ~= "" then
+        return ent.Value
+    end
+    return m and m.Name or ""
+end
+
+local function isBossMob(m)
+    if not (m and m:IsA("Model")) then return false end
+    if m:GetAttribute("IsBoss") == true or m:GetAttribute("Boss") == true or m:GetAttribute("TelegraphStyle") ~= nil then
+        return true
+    end
+    local mCfg = m:FindFirstChild("Config")
+    if mCfg then
+        local b = mCfg:FindFirstChild("Boss") or mCfg:FindFirstChild("IsBoss")
+        if b and b:IsA("BoolValue") and b.Value then return true end
+        local rsVal = mCfg:FindFirstChild("RespawnSeconds")
+        if rsVal and rsVal:IsA("ValueBase") and (tonumber(rsVal.Value) or 0) >= 90 then
+            return true
+        end
+    end
+    local hum = m:FindFirstChildOfClass("Humanoid")
+    if hum and hum.MaxHealth >= 1500 then
+        return true
+    end
+    return false
+end
+
+local function getActiveFarmTargets()
+    if cfg.farmMode == "boss" then
+        return cfg.farmBossTargets
+    elseif cfg.farmMode == "mob" then
+        return cfg.farmMobTargets
+    end
+    return {}
+end
+
+local function farmMatchesTargets(m)
+    if not (m and m:IsA("Model") and mobAlive(m)) then return false, false end
+    if cfg.farmMode == "any" then return true, true end
+    local targets = getActiveFarmTargets()
+    local hasList = type(targets) == "table" and #targets > 0
+    if not hasList then
+        if cfg.farmMode == "boss" then
+            return isBossMob(m), true
+        end
+        return not isBossMob(m), true
+    end
+    local eLow = entityNameOf(m):lower()
+    for _, want in ipairs(targets) do
+        if type(want) == "string" and want ~= "" then
+            local wLow = want:lower()
+            if eLow == wLow then return true, true end
+            if eLow:find(wLow, 1, true) then return true, false end
+        end
+    end
+    return false, false
+end
+
+local function farmPickMob(myPos)
+    local folder = workspace:FindFirstChild("Mobs")
+    if not folder then return nil end
+    local alivePositions = {}
+    for _, m in ipairs(folder:GetChildren()) do
+        if mobAlive(m) then
+            local rp = rootOf(m)
+            if rp then alivePositions[m] = rp.Position end
+        end
+    end
+    local exactBest, exactScore = nil, math.huge
+    local fuzzyBest, fuzzyScore = nil, math.huge
+    for m, pos in pairs(alivePositions) do
+        local matched, exact = farmMatchesTargets(m)
+        if matched then
+            local d = (pos - myPos).Magnitude
+            local crowd = 0
+            if cfg.farmMode ~= "boss" then
+                for om, opos in pairs(alivePositions) do
+                    if om ~= m and (opos - pos).Magnitude <= 20 then
+                        crowd += 1
+                    end
+                end
+            end
+            local score = d + crowd * 25
+            if exact then
+                if score < exactScore then exactBest, exactScore = m, score end
+            else
+                if score < fuzzyScore then fuzzyBest, fuzzyScore = m, score end
+            end
+        end
+    end
+    return exactBest or fuzzyBest
+end
+
+local function farmGatherSearchCandidates(myPos, now)
+    local cands = {}
+    local function addCand(c)
+        local exp = farm.nav.cooldowns[c.id]
+        if exp and now < exp then return end
+        for _, existing in ipairs(cands) do
+            if Vector2.new(existing.pos.X - c.pos.X, existing.pos.Z - c.pos.Z).Magnitude < 30 then
+                return
+            end
+        end
+        table.insert(cands, c)
+    end
+
+    local targets = getActiveFarmTargets()
+    if type(targets) == "table" then
+        for _, tName in ipairs(targets) do
+            for i, sp in ipairs(getSavedSpots(tName)) do
+                addCand({
+                    id = "saved_" .. tName:lower() .. "_" .. i,
+                    priority = 1,
+                    pos = sp.pos,
+                    dwell = cfg.farmMode == "boss" and cfg.dwellBoss or cfg.dwellDefault,
+                })
+            end
+        end
+    end
+
+    if farm.remotePos then
+        addCand({
+            id = "remote_" .. math.floor(farm.remotePos.X / 25) .. "_" .. math.floor(farm.remotePos.Z / 25),
+            priority = 2,
+            pos = farm.remotePos,
+            dwell = cfg.dwellDefault,
+        })
+    end
+
+    if #cands == 0 then
+        if #farm.nav.fieldPoints == 0 then
+            farm.nav.fieldPoints = buildFieldPoints(myPos)
+        end
+        for i, fp in ipairs(farm.nav.fieldPoints) do
+            addCand({
+                id = "field_" .. i,
+                priority = 3,
+                pos = fp,
+                needsGroundY = true,
+                dwell = cfg.dwellDefault,
+            })
+        end
+    end
+
+    if #cands == 0 and next(farm.nav.cooldowns) ~= nil then
+        table.clear(farm.nav.cooldowns)
+        return farmGatherSearchCandidates(myPos, now)
+    end
+
+    table.sort(cands, function(a, b)
+        if a.priority ~= b.priority then return a.priority < b.priority end
+        return Vector2.new(a.pos.X - myPos.X, a.pos.Z - myPos.Z).Magnitude
+            < Vector2.new(b.pos.X - myPos.X, b.pos.Z - myPos.Z).Magnitude
+    end)
+    return cands
+end
+
+local function farmAskNearestMob(targetName, now)
+    if not (guideRem and guideRem:IsA("RemoteFunction")) or (now - farm.lastQuery) < 2.5 then return end
+    if type(targetName) ~= "string" or targetName == "" then return end
+    farm.lastQuery = now
+    task.spawn(function()
+        local ok, res = pcall(guideRem.InvokeServer, guideRem, "NearestMob", targetName)
+        if ok and type(res) == "table" and typeof(res.position) == "Vector3" then
+            farm.remotePos = res.position
+        end
+    end)
+end
+
+local function updateFarmStatusLabel()
+    if not ui.farmStatusLbl then return end
+    local txt
+    if not farm.running then
+        txt = "Status: Idle"
+    elseif farm.mob and mobAlive(farm.mob) then
+        local hum = farm.mob:FindFirstChildOfClass("Humanoid")
+        if hum and hum.MaxHealth > 0 then
+            txt = string.format("Fighting: %s (%d/%d HP)", entityNameOf(farm.mob), math.floor(hum.Health), math.floor(hum.MaxHealth))
+        else
+            txt = "Fighting: " .. entityNameOf(farm.mob)
+        end
+    else
+        txt = "Status: " .. tostring(farm.stateText or "Searching")
+    end
+    if txt ~= ui.lastFarmStatusText then
+        ui.lastFarmStatusText = txt
+        ui.farmStatusLbl:SetText(txt)
+    end
+end
+
+local function scanFloorTargets()
+    local mobSeen, bossSeen = {}, {}
+    local mobs, bosses = {}, {}
+    local function addTo(list, seen, n)
+        if type(n) == "string" and n ~= "" then
+            local low = n:lower()
+            if not seen[low] then
+                seen[low] = true
+                table.insert(list, n)
+            end
+        end
+    end
+    local folder = workspace:FindFirstChild("Mobs")
+    if folder then
+        for _, m in ipairs(folder:GetChildren()) do
+            if m:IsA("Model") then
+                local name = entityNameOf(m)
+                if isBossMob(m) then
+                    addTo(bosses, bossSeen, name)
+                else
+                    addTo(mobs, mobSeen, name)
+                end
+            end
+        end
+    end
+    local floorTbl = st.spots[placeKey]
+    if type(floorTbl) == "table" then
+        for mKey in pairs(floorTbl) do
+            if not bossSeen[mKey:lower()] then
+                addTo(mobs, mobSeen, mKey)
+            end
+        end
+    end
+    for _, name in ipairs(cfg.farmMobTargets) do
+        addTo(mobs, mobSeen, name)
+    end
+    for _, name in ipairs(cfg.farmBossTargets) do
+        addTo(bosses, bossSeen, name)
+    end
+    table.sort(mobs)
+    table.sort(bosses)
+    return mobs, bosses
+end
+
+local function refreshFarmTargetLists()
+    local mobs, bosses = scanFloorTargets()
+    table.clear(ui.mobItems)
+    for _, v in ipairs(mobs) do table.insert(ui.mobItems, v) end
+    table.clear(ui.bossItems)
+    for _, v in ipairs(bosses) do table.insert(ui.bossItems, v) end
+    return #mobs, #bosses
+end
+
+local function resetFarmState()
+    farm.mob = nil
+    farm.mobHeight = 6
+    farm.mobFootOffset = 3
+    st.parryFacePos = nil
+    st.parryFaceUntil = 0
+    st.threatUntil = 0
+    st.evadeUntil = 0
+    farm.inRangeAt = 0
+    farm.remotePos = nil
+    farm.lastKillPos = nil
+    farm.respawnWaitUntil = 0
+    table.clear(st.handledBossFx)
+    farm.nav.mode = "SELECT"
+    farm.nav.target = nil
+    farm.nav.dwellStart = 0
+    table.clear(farm.nav.fieldPoints)
+    table.clear(farm.nav.cooldowns)
+end
+
+local function disconnectFarmConns()
+    for i = #farm.conns, 1, -1 do
+        pcall(farm.conns[i].Disconnect, farm.conns[i])
+        farm.conns[i] = nil
+    end
+end
+
+local function stopFarm(silent)
+    local wasRunning = farm.running
+    farm.running = false
+    farm.stateText = "Idle"
+    disconnectFarmConns()
+    if not st.alive then
+        setNoclip(lp.Character, false)
+        local ch = lp.Character
+        local myRp = ch and ch:FindFirstChild("HumanoidRootPart")
+        if myRp then
+            pcall(function()
+                myRp.AssemblyLinearVelocity = Vector3.zero
+                myRp.AssemblyAngularVelocity = Vector3.zero
+            end)
+        end
+    end
+    resetFarmState()
+    updateFarmStatusLabel()
+    if wasRunning and not silent then
+        say("Auto Farm stopped", false)
+    end
+end
+
+local function bindFarmRuntime()
+    disconnectFarmConns()
+
+    if combatFx and combatFx:IsA("RemoteEvent") then
+        table.insert(farm.conns, combatFx.OnClientEvent:Connect(function(kind, src, p3, windup)
+            if not farm.running then return end
+            if kind == "parry" and p3 == lp then
+                st.threatUntil = 0
+                st.evadeUntil = 0
+                return
+            end
+            if not (kind == "glint" and typeof(src) == "Instance") then return end
+            local ch = lp.Character
+            local myRp = ch and ch:FindFirstChild("HumanoidRootPart")
+            local srcRp = rootOf(src)
+            if not (myRp and srcRp) then return end
+            if (srcRp.Position - myRp.Position).Magnitude > (mobAttackRange(src) + 4) then return end
+
+            local now = os.clock()
+            local dur = math.clamp(tonumber(windup) or 0.45, 0.15, 2.0)
+            local delaySec = math.max(0, dur - 0.14)
+            st.threatUntil = math.max(st.threatUntil, now + dur + 0.08)
+
+            if not canParryAt(workspace:GetServerTimeNow() + delaySec) then
+                if cfg.autoDodge then
+                    st.evadeUntil = math.max(st.evadeUntil, now + dur + 0.25)
+                    task.delay(math.max(0, dur - 0.12), function()
+                        if farm.running and mobAlive(src) then
+                            tryDash(os.clock())
+                        end
+                    end)
+                end
+                return
+            end
+
+            task.delay(delaySec, function()
+                if not (farm.running and mobAlive(src)) then return end
+                local curCh = lp.Character
+                local curRp = curCh and curCh:FindFirstChild("HumanoidRootPart")
+                local curSrcRp = rootOf(src)
+                if not (curRp and curSrcRp) then return end
+                if (curSrcRp.Position - curRp.Position).Magnitude > (mobAttackRange(src) + 4) then return end
+                reactToThreat("parry", 0.18, curSrcRp.Position)
+            end)
+        end))
+    end
+
+    local function hookFarmMobs(mobsFolder)
+        if not mobsFolder then return end
+        table.insert(farm.conns, mobsFolder.ChildAdded:Connect(function(child)
+            if not farm.running then return end
+            task.defer(function()
+                if not (farm.running and child and child.Parent) then return end
+                for _ = 1, 10 do
+                    if farmMatchesTargets(child) then
+                        local rp = rootOf(child)
+                        if rp then
+                            recordMobSpawn(entityNameOf(child), rp.Position)
+                            if not mobAlive(farm.mob) then
+                                farm.mob = child
+                                farm.mobHeight, farm.mobFootOffset = measureMob(child)
+                                farm.inRangeAt = 0
+                                farm.nav.mode = "SELECT"
+                                farm.nav.target = nil
+                            end
+                        end
+                        return
+                    end
+                    task.wait(0.08)
+                end
+            end)
+        end))
+    end
+
+    hookFarmMobs(workspace:FindFirstChild("Mobs"))
+    table.insert(farm.conns, workspace.ChildAdded:Connect(function(ch)
+        if farm.running and ch.Name == "Mobs" then
+            hookFarmMobs(ch)
+        end
+    end))
+
+    table.insert(farm.conns, run.Heartbeat:Connect(function(dt)
+        if not farm.running then return end
+        local ch = lp.Character
+        local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+        local myRp = ch and ch:FindFirstChild("HumanoidRootPart")
+        if not (hum and hum.Health > 0 and myRp) then return end
+
+        local now = os.clock()
+        if ui.farmStatusLbl and (now - ui.lastFarmStatusTick) >= 0.35 then
+            ui.lastFarmStatusTick = now
+            updateFarmStatusLabel()
+        end
+        fillStam()
+        checkBossTelegraphs(myRp.Position)
+        if not (inputFn and inputFn.Parent) then
+            inputFn, cfgFn = getBinds()
+        end
+        setNoclip(ch, true)
+
+        if farm.mob and not mobAlive(farm.mob) then
+            local deadRp = rootOf(farm.mob)
+            if deadRp then
+                farm.lastKillPos = deadRp.Position
+                farm.respawnWaitUntil = now + (cfg.farmMode == "boss" and 15 or cfg.respawnGrace)
+            end
+            farm.mob = nil
+            farm.inRangeAt = 0
+        end
+
+        if not farm.mob then
+            farm.mob = farmPickMob(myRp.Position)
+            if farm.mob then
+                farm.mobHeight, farm.mobFootOffset = measureMob(farm.mob)
+                farm.inRangeAt = 0
+                farm.nav.mode = "SELECT"
+                farm.nav.target = nil
+                local rp = rootOf(farm.mob)
+                if rp then recordMobSpawn(entityNameOf(farm.mob), rp.Position) end
+            end
+        end
+
+        if not farm.mob then
+            farm.stateText = cfg.farmMode == "boss" and "Waiting for Boss" or "Searching"
+            if farm.lastKillPos and now < farm.respawnWaitUntil then
+                local campPos = farm.lastKillPos - Vector3.new(0, cfg.belowDepth, 0)
+                flyTo(myRp, campPos, farm.lastKillPos, dt)
+                return
+            end
+            farm.lastKillPos = nil
+
+            local targets = getActiveFarmTargets()
+            if type(targets) == "table" and targets[1] then
+                farmAskNearestMob(targets[1], now)
+            end
+
+            local cands = farmGatherSearchCandidates(myRp.Position, now)
+            local nav = farm.nav
+            if not nav.target then
+                if #cands == 0 then return end
+                nav.target = cands[1]
+                nav.mode = "TRAVEL"
+                nav.dwellStart = 0
+            end
+
+            local tgt = nav.target
+            if nav.mode == "TRAVEL" then
+                local goalPos = resolveNavGoal(tgt, myRp.Position)
+                local d = flyTo(myRp, goalPos, goalPos, dt)
+                if d <= 12 then
+                    nav.mode = "DWELL"
+                    nav.dwellStart = now
+                end
+                return
+            end
+
+            if nav.mode == "DWELL" then
+                local goalPos = resolveNavGoal(tgt, myRp.Position)
+                flyTo(myRp, goalPos, goalPos, dt)
+                if (now - nav.dwellStart) >= (tgt.dwell or cfg.dwellDefault) then
+                    nav.cooldowns[tgt.id] = now + cfg.candidateCooldown
+                    nav.target = nil
+                    nav.mode = "SELECT"
+                end
+                return
+            end
+            return
+        end
+
+        farm.remotePos = nil
+        farm.stateText = "Fighting " .. entityNameOf(farm.mob)
+        local tRp = rootOf(farm.mob)
+        if not tRp then farm.mob = nil; return end
+
+        local c = _G.CV4Cfg
+        local casting = _G.SBOSkillKit and _G.SBOSkillKit.casting and _G.SBOSkillKit.casting()
+        local evading = now < st.evadeUntil
+        local wantStrike = (not evading) and (now >= st.threatUntil)
+
+        local flatBack = Vector3.new(-tRp.CFrame.LookVector.X, 0, -tRp.CFrame.LookVector.Z)
+        if flatBack.Magnitude < 0.05 then flatBack = Vector3.new(0, 0, 1) else flatBack = flatBack.Unit end
+
+        local strikePos
+        if cfg.posMode == "below" then
+            local feetY = tRp.Position.Y - (farm.mobFootOffset or 3)
+            strikePos = Vector3.new(tRp.Position.X, feetY - cfg.belowDepth, tRp.Position.Z) + flatBack * cfg.belowOffset
+        elseif cfg.posMode == "above" then
+            local strikeH = math.max(cfg.aboveHeight, farm.mobHeight * 0.5 + 3.5)
+            strikePos = tRp.Position + Vector3.new(0, strikeH, 0) + flatBack * cfg.aboveBack
+        else
+            strikePos = tRp.Position + Vector3.new(0, cfg.heightOff, 0) + flatBack * cfg.backDist
+        end
+
+        local goalPos = strikePos
+        if evading then
+            if cfg.posMode == "below" then
+                goalPos = strikePos - Vector3.new(0, cfg.evadeExtraDepth, 0)
+            elseif cfg.posMode == "above" then
+                goalPos = strikePos + Vector3.new(0, cfg.evadeExtraDepth, 0)
+            else
+                goalPos = strikePos + flatBack * cfg.evadeExtraDepth
+            end
+        end
+
+        local lookTarget = (now < st.parryFaceUntil and st.parryFacePos) or tRp.Position
+        if not casting then
+            flyTo(myRp, goalPos, lookTarget, dt)
+        elseif cfg.posMode == "above" or cfg.posMode == "below" then
+            local v = myRp.AssemblyLinearVelocity
+            if v.Y < 0 then
+                myRp.AssemblyLinearVelocity = Vector3.new(v.X, 0, v.Z)
+            end
+        end
+
+        ensureSword(inputFn, cfgFn, c, now)
+
+        local distToStrike = (strikePos - myRp.Position).Magnitude
+        if wantStrike and distToStrike <= cfg.strikeDist then
+            if farm.inRangeAt == 0 then farm.inRangeAt = now end
+            if now - farm.inRangeAt >= cfg.settleTime then
+                if tryCastSkill(inputFn, c, now) then
+                    farm.inRangeAt = 0
+                elseif inputFn and canSwing(c, now) then
+                    st.lastSwing = now
+                    farm.inRangeAt = 0
+                    press(inputFn, "AttackButton")
+                end
+            end
+        else
+            farm.inRangeAt = 0
+        end
+    end))
+end
+
 local function stopAutoQuest(silent)
     local wasAlive = st.alive
     st.alive = false
@@ -1848,6 +2437,10 @@ end
 
 local function startAutoQuest()
     if st.alive then return true end
+    if farm.running then
+        stopFarm(true)
+        if ui.farmToggle then ui.farmToggle:SetValue(false, false) end
+    end
     if not questEv then
         questEv = rs:FindFirstChild("QuestEvent")
     end
@@ -2313,6 +2906,23 @@ local function startAutoQuest()
     return true
 end
 
+local function startFarm()
+    if farm.running then return true end
+    if st.alive then
+        stopAutoQuest(true)
+        if ui.autoToggle then ui.autoToggle:SetValue(false, false) end
+    end
+    loadSpots()
+    updateSpotsLabel()
+    farm.running = true
+    farm.stateText = "Starting"
+    resetFarmState()
+    bindFarmRuntime()
+    updateFarmStatusLabel()
+    say("Auto Farm started (" .. tostring(cfg.farmMode) .. ")", true)
+    return true
+end
+
 loadSpots()
 cacheGiverPositions()
 
@@ -2334,6 +2944,7 @@ local function unload()
     ui.unloaded = true
     elevate()
     stopAutoQuest(true)
+    stopFarm(true)
     if env._blubbyOff == unload then
         env._blubbyOff = nil
     end
@@ -2516,6 +3127,127 @@ do
             writeSpotsFile()
             resetDiscovery()
             say("Cleared all saved spots", true)
+        end
+    )
+end
+
+do
+    local farmTab = win:CreateTab("Farm", "Mob & Boss Farm")
+    local catFarm = farmTab:CreateCategory("Mob & Boss Farm", true, 1)
+
+    ui.farmStatusLbl = catFarm:CreateLabel("Status: Idle")
+
+    ui.farmToggle = catFarm:CreateToggle(
+        "Auto Farm",
+        "Farm selected mobs or bosses without doing quests",
+        false,
+        function(on)
+            if on then
+                if not startFarm() then
+                    ui.farmToggle:SetValue(false, false)
+                end
+            else
+                stopFarm(false)
+            end
+        end
+    )
+
+    local FARM_MODE_LABELS = { mob = "Mob", boss = "Boss", any = "Any" }
+    local FARM_MODE_KEYS = { Mob = "mob", Boss = "boss", Any = "any" }
+
+    catFarm:CreateDropdown(
+        "Farm Mode",
+        "Choose whether to farm Mobs, Bosses, or Any",
+        { "Mob", "Boss", "Any" },
+        FARM_MODE_LABELS[cfg.farmMode] or "Mob",
+        function(choice)
+            cfg.farmMode = FARM_MODE_KEYS[choice] or "mob"
+            resetFarmState()
+            saveCfg()
+        end
+    )
+
+    refreshFarmTargetLists()
+
+    local function listToMap(list)
+        local m = {}
+        if type(list) == "table" then
+            for _, v in ipairs(list) do
+                if type(v) == "string" and v ~= "" then m[v] = true end
+            end
+        end
+        return m
+    end
+
+    local function mapToList(m)
+        local out = {}
+        if type(m) == "table" then
+            for k, v in pairs(m) do
+                if v == true and type(k) == "string" and k ~= "" then
+                    table.insert(out, k)
+                end
+            end
+        end
+        table.sort(out)
+        return out
+    end
+
+    ui.mobMulti = catFarm:CreateMultiDropdown(
+        "Target Mobs",
+        "Multiple choice (leave empty for all non-boss mobs)",
+        ui.mobItems,
+        listToMap(cfg.farmMobTargets),
+        function(selectedMap)
+            cfg.farmMobTargets = mapToList(selectedMap)
+            resetFarmState()
+            saveCfg()
+        end
+    )
+
+    ui.bossMulti = catFarm:CreateMultiDropdown(
+        "Target Bosses",
+        "Multiple choice (leave empty for all bosses)",
+        ui.bossItems,
+        listToMap(cfg.farmBossTargets),
+        function(selectedMap)
+            cfg.farmBossTargets = mapToList(selectedMap)
+            resetFarmState()
+            saveCfg()
+        end
+    )
+
+    catFarm:CreateButton(
+        "Refresh Mob / Boss List",
+        "Rescan spawned mobs, bosses, and saved spots",
+        "Refresh",
+        function()
+            local mCount, bCount = refreshFarmTargetLists()
+            say(string.format("Found %d mob(s), %d boss(es)", mCount, bCount), true)
+        end
+    )
+
+    catFarm:CreateButton(
+        "Clear Selected Targets",
+        "Reset selected mobs and bosses back to all",
+        "Clear",
+        function()
+            cfg.farmMobTargets = {}
+            cfg.farmBossTargets = {}
+            if ui.mobMulti then ui.mobMulti:SetValue({}, false) end
+            if ui.bossMulti then ui.bossMulti:SetValue({}, false) end
+            resetFarmState()
+            saveCfg()
+            say("Cleared selected farm targets", true)
+        end
+    )
+
+    catFarm:CreateSlider(
+        "Boss Dwell Time",
+        "Seconds to wait at each boss spot before rotating",
+        2.0, 20.0, cfg.dwellBoss, 0.5,
+        function(v)
+            cfg.dwellBoss = v
+            queueSave()
         end
     )
 end
