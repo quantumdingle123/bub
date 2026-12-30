@@ -1,8 +1,3 @@
--- ==============================================================================
--- [ SYNTAXIS HUB - SBO:R (blubby) ]
--- Built with SyntaxisLib v2.6.0
--- ==============================================================================
-
 local plrs = game:GetService("Players")
 local rs = game:GetService("ReplicatedStorage")
 local run = game:GetService("RunService")
@@ -2342,10 +2337,6 @@ local function startAutoQuest()
     return true
 end
 
--- ==============================================================================
--- [ SYNTAXIS GUI SETUP ]
--- ==============================================================================
-
 loadSpots()
 cacheGiverPositions()
 
@@ -2381,7 +2372,6 @@ env._blubbyOff = unload
 local POS_LABELS = { below = "Below", above = "Above", back = "Back" }
 local POS_KEYS = { Below = "below", Above = "above", Back = "back" }
 
--- 1. Quest Tab
 do
     local questTab = win:CreateTab("Quest", "Auto Quest")
     local catQuest = questTab:CreateCategory("Auto Quest", true, 1)
@@ -2564,7 +2554,6 @@ do
     )
 end
 
--- 2. Combat & Positioning Tab
 do
     local combatTab = win:CreateTab("Combat", "Combat & Positioning")
 
@@ -2695,7 +2684,6 @@ do
     end)
 end
 
--- 3. Settings Tab (18 Themes, Transparency, Built-in Anti-AFK)
 win:CreateSettingsTab("Settings", "Settings", {
     OnThemeSelected = function(themeName)
         uiState.themeName = themeName
