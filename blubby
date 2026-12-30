@@ -297,7 +297,7 @@ local function loadCfg()
     if d.posMode == "below" or d.posMode == "above" or d.posMode == "back" then
         cfg.posMode = d.posMode
     end
-    if d.farmMode == "mob" or d.farmMode == "boss" or d.farmMode == "any" then
+    if d.farmMode == "mob" or d.farmMode == "boss" or d.farmMode == "miniboss" or d.farmMode == "any" then
         cfg.farmMode = d.farmMode
     end
     if type(d.farmMobTargets) == "table" then
@@ -473,6 +473,12 @@ local farm = {
     mobFootOffset = 3,
     inRangeAt = 0,
     lastQuery = 0,
+    doorBusy = false,
+    doorAttempts = 0,
+    doorFallback = false,
+    doorSettleAt = 0,
+    lastDoorAt = 0,
+    roomWaitUntil = 0,
     remotePos = nil,
     lastKillPos = nil,
     respawnWaitUntil = 0,
@@ -750,16 +756,14 @@ local function buildFieldPoints(refPos)
         local wpFolder = workspace:FindFirstChild("Waypoints")
         local sampleWp = wpFolder and wpFolder:FindFirstChild("1")
         local samplePos = sampleWp and posOf(sampleWp)
-        for k, v in pairs(floorAtlas) do
-            if type(k) == "number" and type(v) == "table" then
-                if samplePos and type(v.map) == "table" and type(v.map.waypoints) == "table" and v.map.waypoints[1] then
+        if samplePos then
+            for k, v in pairs(floorAtlas) do
+                if type(k) == "number" and type(v) == "table" and type(v.map) == "table" and type(v.map.waypoints) == "table" and v.map.waypoints[1] then
                     local wx, wz = v.map.waypoints[1][1], v.map.waypoints[1][2]
                     if (Vector2.new(samplePos.X, samplePos.Z) - Vector2.new(wx, wz)).Magnitude < 50 then
                         atlasEntry = v
                         break
                     end
-                elseif not atlasEntry then
-                    atlasEntry = v
                 end
             end
         end
@@ -1944,8 +1948,96 @@ local function isBossMob(m)
     return false
 end
 
+local function isBossMode()
+    return cfg.farmMode == "boss" or cfg.farmMode == "miniboss"
+end
+
+local roomDoorCache = {}
+local function findRoomDoor(actionWord, roomType)
+    local inter = workspace:FindFirstChild("Interactions")
+    if not inter then return nil, nil end
+    local actLow = actionWord:lower()
+    local key = actLow .. ":" .. tostring(roomType)
+    local now = os.clock()
+    local c = roomDoorCache[key]
+    if c and (now - c.t) < 0.5 then
+        if c.prompt and c.prompt.Parent and c.prompt.Enabled and c.pos then
+            return c.prompt, c.pos
+        elseif not c.prompt then
+            return nil, nil
+        end
+    end
+    for _, item in ipairs(inter:GetChildren()) do
+        for _, d in ipairs(item:GetDescendants()) do
+            if d:IsA("ProximityPrompt") and d.Enabled then
+                local txt = (d.ObjectText .. " " .. d.ActionText):lower()
+                if txt:find(actLow, 1, true) then
+                    local okRoom = false
+                    if roomType == "miniboss" then
+                        okRoom = txt:find("miniboss", 1, true) ~= nil
+                    elseif roomType == "boss" then
+                        okRoom = txt:find("boss", 1, true) ~= nil and txt:find("miniboss", 1, true) == nil
+                    end
+                    if okRoom then
+                        local par = d.Parent
+                        local p = (par and par:IsA("BasePart") and par.Position)
+                            or (par and par:IsA("Attachment") and par.WorldPosition)
+                            or posOf(item)
+                        if p then
+                            roomDoorCache[key] = { t = now, prompt = d, pos = p }
+                            return d, p
+                        end
+                    end
+                end
+            end
+        end
+    end
+    roomDoorCache[key] = { t = now, prompt = nil, pos = nil }
+    return nil, nil
+end
+
+local function attemptRoomDoor(prompt, myRp)
+    if farm.doorBusy then return end
+    farm.doorBusy = true
+    farm.doorSettleAt = 0
+    farm.lastDoorAt = os.clock()
+    local beforePos = myRp.Position
+    farm.stateText = "Entering " .. (prompt.ObjectText ~= "" and prompt.ObjectText or "Boss Room")
+
+    task.spawn(function()
+        triggerPrompt(prompt)
+        local moved = false
+        for _ = 1, 30 do
+            task.wait(0.1)
+            if not farm.running then
+                farm.doorBusy = false
+                return
+            end
+            local curCh = lp.Character
+            local curRp = curCh and curCh:FindFirstChild("HumanoidRootPart")
+            if curRp and (curRp.Position - beforePos).Magnitude >= 60 then
+                moved = true
+                break
+            end
+        end
+        if moved then
+            farm.doorAttempts = 0
+            farm.doorFallback = false
+            farm.mob = nil
+            farm.roomWaitUntil = os.clock() + 1.5
+        else
+            farm.doorAttempts += 1
+            if farm.doorAttempts >= 3 then
+                farm.doorFallback = true
+            end
+        end
+        farm.lastDoorAt = os.clock()
+        farm.doorBusy = false
+    end)
+end
+
 local function getActiveFarmTargets()
-    if cfg.farmMode == "boss" then
+    if isBossMode() then
         return cfg.farmBossTargets
     elseif cfg.farmMode == "mob" then
         return cfg.farmMobTargets
@@ -1953,13 +2045,20 @@ local function getActiveFarmTargets()
     return {}
 end
 
-local function farmMatchesTargets(m)
+local function farmMatchesTargets(m, roomExitPos)
     if not (m and m:IsA("Model") and mobAlive(m)) then return false, false end
     if cfg.farmMode == "any" then return true, true end
     local targets = getActiveFarmTargets()
     local hasList = type(targets) == "table" and #targets > 0
     if not hasList then
-        if cfg.farmMode == "boss" then
+        if isBossMode() then
+            if roomExitPos then
+                local rp = rootOf(m)
+                if rp and (rp.Position - roomExitPos).Magnitude <= 320 then
+                    return true, true
+                end
+                return false, false
+            end
             return isBossMob(m), true
         end
         return not isBossMob(m), true
@@ -1975,7 +2074,7 @@ local function farmMatchesTargets(m)
     return false, false
 end
 
-local function farmPickMob(myPos)
+local function farmPickMob(myPos, roomExitPos)
     local folder = workspace:FindFirstChild("Mobs")
     if not folder then return nil end
     local alivePositions = {}
@@ -1985,14 +2084,27 @@ local function farmPickMob(myPos)
             if rp then alivePositions[m] = rp.Position end
         end
     end
+
+    if isBossMode() and roomExitPos then
+        local best, bestHp = nil, -1
+        for m, pos in pairs(alivePositions) do
+            if (pos - roomExitPos).Magnitude <= 320 and farmMatchesTargets(m, roomExitPos) then
+                local hum = m:FindFirstChildOfClass("Humanoid")
+                local hp = hum and hum.MaxHealth or 0
+                if hp > bestHp then best, bestHp = m, hp end
+            end
+        end
+        return best
+    end
+
     local exactBest, exactScore = nil, math.huge
     local fuzzyBest, fuzzyScore = nil, math.huge
     for m, pos in pairs(alivePositions) do
-        local matched, exact = farmMatchesTargets(m)
+        local matched, exact = farmMatchesTargets(m, roomExitPos)
         if matched then
             local d = (pos - myPos).Magnitude
             local crowd = 0
-            if cfg.farmMode ~= "boss" then
+            if not isBossMode() then
                 local px, py, pz = pos.X, pos.Y, pos.Z
                 for om, opos in pairs(alivePositions) do
                     if om ~= m then
@@ -2037,7 +2149,7 @@ local function farmGatherSearchCandidates(myPos, now)
                     id = "saved_" .. tName:lower() .. "_" .. i,
                     priority = 1,
                     pos = sp.pos,
-                    dwell = cfg.farmMode == "boss" and cfg.dwellBoss or cfg.dwellDefault,
+                    dwell = isBossMode() and cfg.dwellBoss or cfg.dwellDefault,
                 })
             end
         end
@@ -2175,7 +2287,13 @@ local function resetFarmState()
     st.threatUntil = 0
     st.evadeUntil = 0
     farm.inRangeAt = 0
+    farm.doorBusy = false
+    farm.doorAttempts = 0
+    farm.doorFallback = false
+    farm.doorSettleAt = 0
+    farm.roomWaitUntil = 0
     farm.remotePos = nil
+    table.clear(roomDoorCache)
     farm.lastKillPos = nil
     farm.respawnWaitUntil = 0
     table.clear(st.handledBossFx)
@@ -2269,8 +2387,12 @@ local function bindFarmRuntime()
             if not farm.running then return end
             task.defer(function()
                 if not (farm.running and child and child.Parent) then return end
+                local roomExitPos = nil
+                if isBossMode() then
+                    _, roomExitPos = findRoomDoor("exit", cfg.farmMode)
+                end
                 for _ = 1, 10 do
-                    if farmMatchesTargets(child) then
+                    if farmMatchesTargets(child, roomExitPos) then
                         local rp = rootOf(child)
                         if rp then
                             recordMobSpawn(entityNameOf(child), rp.Position)
@@ -2311,16 +2433,51 @@ local function bindFarmRuntime()
         end
         fillStam()
         checkBossTelegraphs(myRp.Position)
+        if farm.doorBusy then return end
+
         if not (inputFn and inputFn.Parent) then
             inputFn, cfgFn = getBinds()
         end
         setNoclip(ch, true)
 
+        local roomExitPos = nil
+        local roomEnterPrompt, roomEnterPos = nil, nil
+        if isBossMode() then
+            _, roomExitPos = findRoomDoor("exit", cfg.farmMode)
+            roomEnterPrompt, roomEnterPos = findRoomDoor("enter", cfg.farmMode)
+            if roomExitPos and (myRp.Position - roomExitPos).Magnitude > 300 then
+                farm.mob = nil
+                if roomEnterPrompt and roomEnterPos and not farm.doorFallback then
+                    farm.stateText = "Traveling to " .. (cfg.farmMode == "miniboss" and "Miniboss Door" or "Boss Door")
+                    flyTo(myRp, roomEnterPos + Vector3.new(0, 0.5, 0), roomEnterPos, dt)
+                    local realDist = (myRp.Position - roomEnterPos).Magnitude
+                    local trigDist = math.clamp(
+                        roomEnterPrompt.MaxActivationDistance > 0 and (roomEnterPrompt.MaxActivationDistance - 2) or 4.5,
+                        2,
+                        4.5
+                    )
+                    if realDist <= trigDist then
+                        if farm.doorSettleAt == 0 then farm.doorSettleAt = now end
+                        if (now - farm.doorSettleAt) >= 0.25 and (now - farm.lastDoorAt) >= 1.5 then
+                            attemptRoomDoor(roomEnterPrompt, myRp)
+                        end
+                    else
+                        farm.doorSettleAt = 0
+                    end
+                    return
+                else
+                    farm.stateText = "Flying to " .. (cfg.farmMode == "miniboss" and "Miniboss Room" or "Boss Room")
+                    flyTo(myRp, roomExitPos + Vector3.new(0, 2, 0), roomExitPos, dt)
+                    return
+                end
+            end
+        end
+
         if farm.mob and not mobAlive(farm.mob) then
             local deadRp = rootOf(farm.mob)
             if deadRp then
                 farm.lastKillPos = deadRp.Position
-                farm.respawnWaitUntil = now + (cfg.farmMode == "boss" and 15 or cfg.respawnGrace)
+                farm.respawnWaitUntil = now + (isBossMode() and 30 or cfg.respawnGrace)
             end
             farm.mob = nil
             farm.inRangeAt = 0
@@ -2328,7 +2485,7 @@ local function bindFarmRuntime()
 
         if not farm.mob and (now - (farm.lastMobScan or 0)) >= 0.15 then
             farm.lastMobScan = now
-            farm.mob = farmPickMob(myRp.Position)
+            farm.mob = farmPickMob(myRp.Position, roomExitPos)
             if farm.mob then
                 farm.mobHeight, farm.mobFootOffset = measureMob(farm.mob)
                 farm.inRangeAt = 0
@@ -2340,7 +2497,17 @@ local function bindFarmRuntime()
         end
 
         if not farm.mob then
-            farm.stateText = cfg.farmMode == "boss" and "Waiting for Boss" or "Searching"
+            if now < farm.roomWaitUntil then return end
+
+            if isBossMode() and roomExitPos then
+                farm.stateText = "Waiting for " .. (cfg.farmMode == "miniboss" and "Miniboss" or "Boss")
+                local anchor = farm.lastKillPos or (roomExitPos + Vector3.new(0, 2, 0))
+                local campPos = anchor - Vector3.new(0, cfg.belowDepth, 0)
+                flyTo(myRp, campPos, anchor, dt)
+                return
+            end
+
+            farm.stateText = isBossMode() and "Searching for Boss" or "Searching"
             if farm.lastKillPos and now < farm.respawnWaitUntil then
                 local campPos = farm.lastKillPos - Vector3.new(0, cfg.belowDepth, 0)
                 flyTo(myRp, campPos, farm.lastKillPos, dt)
@@ -3208,13 +3375,13 @@ do
         end
     )
 
-    local FARM_MODE_LABELS = { mob = "Mob", boss = "Boss", any = "Any" }
-    local FARM_MODE_KEYS = { Mob = "mob", Boss = "boss", Any = "any" }
+    local FARM_MODE_LABELS = { mob = "Mob", boss = "Boss", miniboss = "Miniboss", any = "Any" }
+    local FARM_MODE_KEYS = { Mob = "mob", Boss = "boss", Miniboss = "miniboss", Any = "any" }
 
     catFarm:CreateDropdown(
         "Farm Mode",
-        "Choose whether to farm Mobs, Bosses, or Any",
-        { "Mob", "Boss", "Any" },
+        "Choose whether to farm Mobs, Bosses, Minibosses, or Any",
+        { "Mob", "Boss", "Miniboss", "Any" },
         FARM_MODE_LABELS[cfg.farmMode] or "Mob",
         function(choice)
             cfg.farmMode = FARM_MODE_KEYS[choice] or "mob"
