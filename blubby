@@ -36,6 +36,9 @@ end
 if type(env.SBOFarm) == "table" and type(env.SBOFarm.destroy) == "function" then
     pcall(env.SBOFarm.destroy)
 end
+if env._SBO_KA_RUNNING then
+    env._SBO_KA_RUNNING = false
+end
 
 local lastErr = {}
 local function bark(tag, msg)
@@ -142,6 +145,15 @@ local uiState = {
 local cfg = {
     questId = nil,
     blacklist = { ["Q0.5"] = true },
+    killAura = false,
+    kaRange = 60,
+    kaMultiTarget = true,
+    kaUseCharge = true,
+    kaChargeDelay = 0.06,
+    kaCritsPerCycle = 4,
+    kaCritDelay = 0.05,
+    kaCycleDelay = 0.35,
+    kaKind = "front",
     useSkill = true,
     useMode = true,
     autoParry = true,
@@ -216,6 +228,12 @@ local function buildCfgPayload()
         antiAfk = uiState.antiAfk == true,
         questId = cfg.questId,
         blacklist = bl,
+        killAura = cfg.killAura == true,
+        kaRange = cfg.kaRange,
+        kaMultiTarget = cfg.kaMultiTarget == true,
+        kaUseCharge = cfg.kaUseCharge == true,
+        kaCritsPerCycle = cfg.kaCritsPerCycle,
+        kaCycleDelay = cfg.kaCycleDelay,
         useSkill = cfg.useSkill == true,
         useMode = cfg.useMode == true,
         autoParry = cfg.autoParry == true,
@@ -318,14 +336,14 @@ local function loadCfg()
     end
 
     local boolKeys = {
-        "useSkill", "useMode", "autoParry", "autoDodge", "hitAndRun", "noclip"
+        "killAura", "kaMultiTarget", "kaUseCharge", "useSkill", "useMode", "autoParry", "autoDodge", "hitAndRun", "noclip"
     }
     for _, k in ipairs(boolKeys) do
         if type(d[k]) == "boolean" then cfg[k] = d[k] end
     end
 
     local numKeys = {
-        "evadeExtraDepth", "skillCooldown", "swingCooldown",
+        "kaRange", "kaCritsPerCycle", "kaCycleDelay", "evadeExtraDepth", "skillCooldown", "swingCooldown",
         "belowDepth", "belowOffset", "safeHeight", "aboveHeight",
         "aboveBack", "backDist", "heightOff", "speed", "strikeDist",
         "dwellDefault", "dwellBoss", "respawnGrace"
@@ -493,6 +511,11 @@ local farm = {
         cooldowns = {},
     },
     conns = {},
+}
+
+local ka = {
+    running = false,
+    gen = 0,
 }
 
 local function updateSpotsLabel()
@@ -2320,6 +2343,152 @@ local function disconnectFarmConns()
     end
 end
 
+local function kaShouldRun()
+    return (not ui.unloaded) and (cfg.killAura or farm.running or st.alive)
+end
+
+local function kaGetTargets()
+    local myRp = rootOf(lp.Character)
+    if not myRp then return {} end
+    local myPos = myRp.Position
+    local maxR = cfg.kaRange
+    local list = {}
+
+    if not cfg.killAura then
+        if farm.running then
+            if not cfg.kaMultiTarget then
+                if farm.mob and mobAlive(farm.mob) then
+                    local rp = rootOf(farm.mob)
+                    if rp then
+                        local d = (rp.Position - myPos).Magnitude
+                        if d <= maxR then
+                            list[1] = { mob = farm.mob, dist = d }
+                        end
+                    end
+                end
+                return list
+            end
+            local roomAnchor = isBossMode() and farm.roomAnchorPos or nil
+            local folder = workspace:FindFirstChild("Mobs")
+            if folder then
+                for _, m in ipairs(folder:GetChildren()) do
+                    if farmMatchesTargets(m, roomAnchor) then
+                        local rp = rootOf(m)
+                        if rp then
+                            local d = (rp.Position - myPos).Magnitude
+                            if d <= maxR then
+                                list[#list + 1] = { mob = m, dist = d }
+                            end
+                        end
+                    end
+                end
+            end
+            table.sort(list, function(a, b) return a.dist < b.dist end)
+            return list
+        elseif st.alive then
+            local step = curStep()
+            if not (step and step.kind == "Kill") then return list end
+            if not cfg.kaMultiTarget then
+                if st.mob and mobAlive(st.mob) then
+                    local rp = rootOf(st.mob)
+                    if rp then
+                        local d = (rp.Position - myPos).Magnitude
+                        if d <= maxR then
+                            list[1] = { mob = st.mob, dist = d }
+                        end
+                    end
+                end
+                return list
+            end
+            local folder = workspace:FindFirstChild("Mobs")
+            if folder then
+                for _, m in ipairs(folder:GetChildren()) do
+                    local matched = mobMatchesTarget(m, step.target)
+                    if matched then
+                        local rp = rootOf(m)
+                        if rp then
+                            local d = (rp.Position - myPos).Magnitude
+                            if d <= maxR then
+                                list[#list + 1] = { mob = m, dist = d }
+                            end
+                        end
+                    end
+                end
+            end
+            table.sort(list, function(a, b) return a.dist < b.dist end)
+            return list
+        end
+    end
+
+    local folder = workspace:FindFirstChild("Mobs")
+    if folder then
+        for _, m in ipairs(folder:GetChildren()) do
+            if m:IsA("Model") and mobAlive(m) then
+                local rp = rootOf(m)
+                if rp then
+                    local d = (rp.Position - myPos).Magnitude
+                    if d <= maxR then
+                        list[#list + 1] = { mob = m, dist = d }
+                    end
+                end
+            end
+        end
+    end
+    table.sort(list, function(a, b) return a.dist < b.dist end)
+    if not cfg.kaMultiTarget and #list > 1 then
+        return { list[1] }
+    end
+    return list
+end
+
+local function syncKillAuraLoop()
+    if kaShouldRun() then
+        if ka.running then return end
+        if not combatAct then
+            combatAct = rs:FindFirstChild("CombatAction")
+        end
+        if not combatAct then return end
+        ka.running = true
+        ka.gen += 1
+        local myGen = ka.gen
+        task.spawn(function()
+            while ka.running and ka.gen == myGen and kaShouldRun() do
+                local targets = kaGetTargets()
+                if #targets > 0 then
+                    if cfg.kaUseCharge then
+                        pcall(combatAct.FireServer, combatAct, "Charge")
+                        task.wait(cfg.kaChargeDelay)
+                        if not (ka.running and ka.gen == myGen and kaShouldRun()) then break end
+                        pcall(combatAct.FireServer, combatAct, "ChargeRelease")
+                        task.wait(cfg.kaChargeDelay)
+                    end
+                    for _ = 1, cfg.kaCritsPerCycle do
+                        if not (ka.running and ka.gen == myGen and kaShouldRun()) then break end
+                        local hitAny = false
+                        for _, entry in ipairs(targets) do
+                            if mobAlive(entry.mob) then
+                                hitAny = true
+                                pcall(combatAct.FireServer, combatAct, "Critical", { target = entry.mob, kind = cfg.kaKind })
+                            end
+                        end
+                        if not hitAny then break end
+                        task.wait(cfg.kaCritDelay)
+                    end
+                    task.wait(cfg.kaCycleDelay)
+                else
+                    task.wait(0.15)
+                end
+            end
+            if ka.gen == myGen then
+                ka.running = false
+            end
+        end)
+    else
+        ka.running = false
+        ka.gen += 1
+    end
+end
+
 local function stopFarm(silent)
     local wasRunning = farm.running
     farm.running = false
@@ -2337,6 +2506,7 @@ local function stopFarm(silent)
         end
     end
     resetFarmState()
+    syncKillAuraLoop()
     updateFarmStatusLabel()
     if wasRunning and not silent then
         say("Auto Farm stopped", false)
@@ -2641,10 +2811,6 @@ local function bindFarmRuntime()
             if now - farm.inRangeAt >= cfg.settleTime then
                 if tryCastSkill(inputFn, c, now) then
                     farm.inRangeAt = 0
-                elseif inputFn and canSwing(c, now) then
-                    st.lastSwing = now
-                    farm.inRangeAt = 0
-                    press(inputFn, "AttackButton")
                 end
             end
         else
@@ -2672,6 +2838,7 @@ local function stopAutoQuest(silent)
     st.mob = nil
     st.doorBusy = false
     st.travelTargetId = nil; st.cachedGiverPos = nil; st.lastGiverScan = 0
+    syncKillAuraLoop()
     updateStatusLabel()
     if wasAlive and not silent then
         say("Stopped", false)
@@ -3146,11 +3313,6 @@ local function startAutoQuest()
                     if tryCastSkill(inputFn, c, now) then
                         if cfg.hitAndRun then st.holdUntil = now + cfg.skillHold end
                         st.inRangeAt = 0
-                    elseif inputFn and canSwing(c, now) then
-                        st.lastSwing = now
-                        if cfg.hitAndRun then st.holdUntil = now + cfg.strikeHold end
-                        st.inRangeAt = 0
-                        press(inputFn, "AttackButton")
                     end
                 end
             elseif not wantStrike or distToStrike > cfg.strikeDist then
@@ -3159,6 +3321,7 @@ local function startAutoQuest()
         end
     end))
 
+    syncKillAuraLoop()
     updateStatusLabel()
     say(cfg.questId and ("Auto Quest: " .. cfg.questId) or "Auto Quest started", true)
     return true
@@ -3176,6 +3339,7 @@ local function startFarm()
     farm.stateText = "Starting"
     resetFarmState()
     bindFarmRuntime()
+    syncKillAuraLoop()
     updateFarmStatusLabel()
     say("Auto Farm started (" .. tostring(cfg.farmMode) .. ")", true)
     return true
@@ -3201,8 +3365,10 @@ local function unload()
     if ui.unloaded then return end
     ui.unloaded = true
     elevate()
+    cfg.killAura = false
     stopAutoQuest(true)
     stopFarm(true)
+    syncKillAuraLoop()
     if env._blubbyOff == unload then
         env._blubbyOff = nil
     end
@@ -3513,7 +3679,40 @@ end
 do
     local combatTab = win:CreateTab("Combat", "Combat & Positioning")
 
-    local catCombat = combatTab:CreateCategory("Skills & Defense", true, 1)
+    local catAura = combatTab:CreateCategory("Kill Aura", true, 1)
+
+    catAura:CreateToggle("Kill Aura (Always On)", "Hit nearby mobs even when Auto Quest / Farm are off", cfg.killAura, function(on)
+        cfg.killAura = on
+        syncKillAuraLoop()
+        saveCfg()
+    end)
+
+    catAura:CreateToggle("Multi-Target", "Hit all valid targets in range instead of nearest only", cfg.kaMultiTarget, function(on)
+        cfg.kaMultiTarget = on
+        saveCfg()
+    end)
+
+    catAura:CreateToggle("Use Charge", "Send Charge / ChargeRelease before each Critical burst", cfg.kaUseCharge, function(on)
+        cfg.kaUseCharge = on
+        saveCfg()
+    end)
+
+    catAura:CreateSlider("Aura Range", "Max Kill Aura distance in studs", 10, 120, cfg.kaRange, 5, function(v)
+        cfg.kaRange = v
+        queueSave()
+    end)
+
+    catAura:CreateSlider("Crits Per Cycle", "Critical fires per burst", 1, 10, cfg.kaCritsPerCycle, 1, function(v)
+        cfg.kaCritsPerCycle = v
+        queueSave()
+    end)
+
+    catAura:CreateSlider("Cycle Delay", "Cooldown between Kill Aura bursts", 0.05, 1.5, cfg.kaCycleDelay, 0.05, function(v)
+        cfg.kaCycleDelay = v
+        queueSave()
+    end)
+
+    local catCombat = combatTab:CreateCategory("Skills & Defense", true, 2)
 
     catCombat:CreateToggle("Auto Skills", "Cast equipped sword skills when off cooldown", cfg.useSkill, function(on)
         cfg.useSkill = on
@@ -3540,7 +3739,7 @@ do
         saveCfg()
     end)
 
-    local catPos = combatTab:CreateCategory("Positioning & Movement", true, 2)
+    local catPos = combatTab:CreateCategory("Positioning & Movement", true, 3)
 
     catPos:CreateDropdown(
         "Position Mode",
@@ -3596,7 +3795,7 @@ do
         queueSave()
     end)
 
-    local catTime = combatTab:CreateCategory("Timings & Search", false, 3)
+    local catTime = combatTab:CreateCategory("Timings & Search", false, 4)
 
     catTime:CreateSlider("Strike Distance", "Max distance to strike point before attacking", 1.5, 12, cfg.strikeDist, 0.5, function(v)
         cfg.strikeDist = v
@@ -3647,3 +3846,4 @@ if win.ScreenGui then
 end
 
 win:Initialize()
+syncKillAuraLoop()
