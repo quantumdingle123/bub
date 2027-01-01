@@ -63,25 +63,19 @@ local function validBody(res)
     return type(res) == "string" and #res > 0 and res:sub(1, 1) ~= "<" and res ~= "404: Not Found"
 end
 
-local function loadLib(url)
-    if type(loadstring) ~= "function" then
-        bark("lib", "loadstring unavailable")
-        return nil
-    end
+local function fetchUrl(url)
     local reqFn = getReq()
-    local body, err
+    local err
     for i = 1, 3 do
         local ok, res = pcall(function() return game:HttpGet(url) end)
         if ok and validBody(res) then
-            body = res
-            break
+            return res, nil
         elseif not ok then
             err = res
         end
         local okA, resA = pcall(function() return game:HttpGetAsync(url) end)
         if okA and validBody(resA) then
-            body = resA
-            break
+            return resA, nil
         elseif not okA and not err then
             err = resA
         end
@@ -91,8 +85,7 @@ local function loadLib(url)
                 local statusOk = (r.StatusCode == nil or r.StatusCode == 200)
                 local successOk = (r.Success == nil or r.Success == true)
                 if statusOk and successOk and validBody(r.Body) then
-                    body = r.Body
-                    break
+                    return r.Body, nil
                 elseif r.StatusCode ~= nil then
                     err = "HTTP " .. tostring(r.StatusCode)
                 end
@@ -102,6 +95,15 @@ local function loadLib(url)
         end
         if i < 3 then task.wait(0.2 * i) end
     end
+    return nil, err
+end
+
+local function loadLib(url)
+    if type(loadstring) ~= "function" then
+        bark("lib", "loadstring unavailable")
+        return nil
+    end
+    local body, err = fetchUrl(url)
     if not body then
         bark("lib", "http fetch failed: " .. tostring(err))
         return nil
@@ -543,26 +545,99 @@ local function writeSpotsFile()
     if okEnc then pcall(writefile, cfg.spotsFile, raw) end
 end
 
-local function loadSpots()
-    if type(readfile) ~= "function" then return end
-    if type(isfile) == "function" and not isfile(cfg.spotsFile) then return end
-    local ok, raw = pcall(readfile, cfg.spotsFile)
-    if not (ok and type(raw) == "string" and raw ~= "") then return end
-    local okDec, tbl = pcall(http.JSONDecode, http, raw)
-    if not (okDec and type(tbl) == "table") then return end
+local SPOTS_URL = "https://raw.githubusercontent.com/quantumdingle123/bub/main/sbor_floor_spots.json"
+local remoteSpotsCache = nil
 
-    for _, mobsTbl in pairs(tbl) do
+local function mergeSpotsTable(dest, src, isPreset)
+    if type(src) ~= "table" then return end
+    for pk, mobsTbl in pairs(src) do
         if type(mobsTbl) == "table" then
+            local pkStr = tostring(pk)
+            dest[pkStr] = dest[pkStr] or {}
             for mKey, val in pairs(mobsTbl) do
+                local lowKey = tostring(mKey):lower()
+                local entries = nil
                 if type(val) == "table" and val.x and val.y and val.z then
-                    mobsTbl[mKey] = {
+                    entries = {
                         { x = val.x, y = val.y, z = val.z, hits = 1, misses = 0, lastSeen = os.time() }
                     }
+                elseif type(val) == "table" then
+                    entries = val
+                end
+                if entries then
+                    local list = dest[pkStr][lowKey]
+                    if type(list) ~= "table" then
+                        list = {}
+                        dest[pkStr][lowKey] = list
+                    end
+                    for _, e in ipairs(entries) do
+                        if type(e) == "table" and e.x and e.y and e.z then
+                            local dup = false
+                            for _, ex in ipairs(list) do
+                                if type(ex) == "table" and ex.x and ex.y and ex.z then
+                                    local dx = ex.x - e.x
+                                    local dy = ex.y - e.y
+                                    local dz = ex.z - e.z
+                                    if (dx * dx + dy * dy + dz * dz) < 2025 then
+                                        if isPreset then ex.preset = true end
+                                        dup = true
+                                        break
+                                    end
+                                end
+                            end
+                            if not dup and #list < 6 then
+                                local copy = {
+                                    x = e.x,
+                                    y = e.y,
+                                    z = e.z,
+                                    hits = e.hits or 1,
+                                    misses = isPreset and 0 or (e.misses or 0),
+                                    lastSeen = e.lastSeen or os.time(),
+                                }
+                                if type(e.door) == "table" and e.door.x and e.door.y and e.door.z then
+                                    copy.door = { x = e.door.x, y = e.door.y, z = e.door.z }
+                                end
+                                if isPreset or e.preset then
+                                    copy.preset = true
+                                end
+                                table.insert(list, copy)
+                            end
+                        end
+                    end
                 end
             end
         end
     end
-    st.spots = tbl
+end
+
+local function fetchRemoteSpots()
+    if remoteSpotsCache ~= nil then return end
+    local body = fetchUrl(SPOTS_URL)
+    if type(body) ~= "string" or body == "" then return end
+    local okDec, tbl = pcall(http.JSONDecode, http, body)
+    if okDec and type(tbl) == "table" then
+        remoteSpotsCache = tbl
+    end
+end
+
+local function loadSpots()
+    local merged = {}
+    if type(readfile) == "function" then
+        local exists = (type(isfile) ~= "function") or isfile(cfg.spotsFile)
+        if exists then
+            local ok, raw = pcall(readfile, cfg.spotsFile)
+            if ok and type(raw) == "string" and raw ~= "" then
+                local okDec, tbl = pcall(http.JSONDecode, http, raw)
+                if okDec and type(tbl) == "table" then
+                    mergeSpotsTable(merged, tbl, false)
+                end
+            end
+        end
+    end
+    if type(remoteSpotsCache) == "table" then
+        mergeSpotsTable(merged, remoteSpotsCache, true)
+    end
+    st.spots = merged
 end
 
 local function vecFromEntry(e)
@@ -636,6 +711,7 @@ end
 
 local function recordSpotMiss(mobName, spotEntry)
     if not (mobName and spotEntry) then return end
+    if spotEntry.preset then return end
     local floorTbl = st.spots[placeKey]
     local list = floorTbl and floorTbl[mobName:lower()]
     if type(list) ~= "table" then return end
@@ -3363,6 +3439,7 @@ local function startFarm()
     return true
 end
 
+fetchRemoteSpots()
 loadSpots()
 cacheGiverPositions()
 
