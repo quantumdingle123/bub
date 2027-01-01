@@ -886,10 +886,9 @@ local function mobMatchesTarget(m, wantName)
     local mCfg = m:FindFirstChild("Config")
     local ent = mCfg and mCfg:FindFirstChild("Entity")
     if ent and ent:IsA("StringValue") then
-        local eLow = ent.Value:lower()
-        local wLow = wantName:lower()
-        if eLow == wLow then return true, true end
-        if eLow:find(wLow, 1, true) then return true, false end
+        if ent.Value:lower() == wantName:lower() then
+            return true, true
+        end
     end
     return false, false
 end
@@ -2096,9 +2095,7 @@ local function farmMatchesTargets(m, roomAnchor)
     local eLow = entityNameOf(m):lower()
     for _, want in ipairs(targets) do
         if type(want) == "string" and want ~= "" then
-            local wLow = want:lower()
-            if eLow == wLow then return true, true end
-            if eLow:find(wLow, 1, true) then return true, false end
+            if eLow == want:lower() then return true, true end
         end
     end
     return false, false
