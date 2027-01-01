@@ -3,6 +3,9 @@ local rs = game:GetService("ReplicatedStorage")
 local run = game:GetService("RunService")
 local sg = game:GetService("StarterGui")
 local http = game:GetService("HttpService")
+local uis = game:GetService("UserInputService")
+local okVim, vimRes = pcall(game.GetService, game, "VirtualInputManager")
+local vim = okVim and vimRes or nil
 
 local lp = plrs.LocalPlayer or plrs.PlayerAdded:Wait()
 local pgui = lp:WaitForChild("PlayerGui")
@@ -1709,13 +1712,27 @@ local function checkBossTelegraphs(myPos)
     end
 end
 
+local function triggerUnsheathe(iFn)
+    if vim and uis.KeyboardEnabled then
+        task.spawn(function()
+            pcall(vim.SendKeyEvent, vim, true, Enum.KeyCode.Q, false, game)
+            task.wait(0.05)
+            pcall(vim.SendKeyEvent, vim, false, Enum.KeyCode.Q, false, game)
+        end)
+        return
+    end
+    if iFn then
+        press(iFn, "EquipButton")
+    end
+end
+
 local function ensureSword(iFn, cFn, c, now)
-    if not iFn or st.equipping or (now - st.lastEquip) < 1.1 then return end
+    if (not iFn and not (vim and uis.KeyboardEnabled)) or st.equipping or (now - st.lastEquip) < 1.1 then return end
     if c then
         st.swordReady = (c.swordequipped == true)
         if not c.swordequipped and not c.swordaction then
             st.lastEquip = now
-            press(iFn, "EquipButton")
+            triggerUnsheathe(iFn)
         end
         return
     end
@@ -1729,7 +1746,7 @@ local function ensureSword(iFn, cFn, c, now)
                 local okAct, busy = pcall(cFn.Invoke, cFn, "swordaction")
                 if not (okAct and busy) then
                     st.lastEquip = os.clock()
-                    pcall(iFn.Invoke, iFn, "EquipButton", Enum.UserInputState.Begin)
+                    triggerUnsheathe(iFn)
                 end
             end
         end
@@ -2452,6 +2469,10 @@ local function syncKillAuraLoop()
             while ka.running and ka.gen == myGen and kaShouldRun() do
                 local targets = kaGetTargets()
                 if #targets > 0 then
+                    if not (inputFn and inputFn.Parent) then
+                        inputFn, cfgFn = getBinds()
+                    end
+                    ensureSword(inputFn, cfgFn, _G.CV4Cfg, os.clock())
                     if cfg.kaUseCharge then
                         pcall(combatAct.FireServer, combatAct, "Charge")
                         task.wait(cfg.kaChargeDelay)
