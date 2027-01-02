@@ -4,6 +4,7 @@ local run = game:GetService("RunService")
 local sg = game:GetService("StarterGui")
 local http = game:GetService("HttpService")
 local uis = game:GetService("UserInputService")
+local tpSvc = game:GetService("TeleportService")
 local okVim, vimRes = pcall(game.GetService, game, "VirtualInputManager")
 local vim = okVim and vimRes or nil
 
@@ -197,6 +198,11 @@ local cfg = {
     candidateCooldown = 120,
     spotsFile = "sbor_spots.json",
     noclip = true,
+    autoQuest = false,
+    autoFarm = false,
+    serverHop = false,
+    hopDistance = 80,
+    autoExecute = false,
 }
 
 local cfgFolder = "Syntaxis"
@@ -270,6 +276,11 @@ local function buildCfgPayload()
         dwellBoss = cfg.dwellBoss,
         respawnGrace = cfg.respawnGrace,
         noclip = cfg.noclip == true,
+        autoQuest = cfg.autoQuest == true,
+        autoFarm = cfg.autoFarm == true,
+        serverHop = cfg.serverHop == true,
+        hopDistance = cfg.hopDistance,
+        autoExecute = cfg.autoExecute == true,
     }
 end
 
@@ -347,21 +358,26 @@ local function loadCfg()
     end
 
     local boolKeys = {
-        "killAura", "kaMultiTarget", "kaUseCharge", "useSkill", "useMode", "autoParry", "autoDodge", "hitAndRun", "noclip"
+        "killAura", "kaMultiTarget", "kaUseCharge", "useSkill", "useMode", "autoParry", "autoDodge", "hitAndRun", "noclip",
+        "autoQuest", "autoFarm", "serverHop", "autoExecute"
     }
     for _, k in ipairs(boolKeys) do
         if type(d[k]) == "boolean" then cfg[k] = d[k] end
+    end
+    if cfg.autoQuest and cfg.autoFarm then
+        cfg.autoFarm = false
     end
 
     local numKeys = {
         "kaRange", "kaCritsPerCycle", "kaCycleDelay", "evadeExtraDepth", "skillCooldown", "swingCooldown",
         "belowDepth", "belowOffset", "safeHeight", "aboveHeight",
         "aboveBack", "backDist", "heightOff", "speed", "strikeDist",
-        "dwellDefault", "dwellBoss", "respawnGrace"
+        "dwellDefault", "dwellBoss", "respawnGrace", "hopDistance"
     }
     for _, k in ipairs(numKeys) do
         if type(d[k]) == "number" then cfg[k] = d[k] end
     end
+    cfg.hopDistance = math.clamp(cfg.hopDistance or 80, 20, 300)
 end
 
 loadCfg()
@@ -3708,6 +3724,151 @@ local function startFarm()
     return true
 end
 
+local hopSt = {
+    url = "https://raw.githubusercontent.com/quantumdingle123/bub/main/blubby",
+    hopping = false,
+    queued = false,
+    loopRunning = false,
+    lastAttempt = 0,
+    visited = {},
+    conns = {},
+}
+
+function hopSt.getQueueFn()
+    if type(queue_on_teleport) == "function" then return queue_on_teleport end
+    if type(queueonteleport) == "function" then return queueonteleport end
+    if syn ~= nil and type(syn) == "table" and type(syn.queue_on_teleport) == "function" then return syn.queue_on_teleport end
+    if fluxus ~= nil and type(fluxus) == "table" and type(fluxus.queue_on_teleport) == "function" then return fluxus.queue_on_teleport end
+    return nil
+end
+
+function hopSt.armAutoExec()
+    if not cfg.autoExecute or hopSt.queued then return false end
+    local qfn = hopSt.getQueueFn()
+    if not qfn then return false end
+    local payload = 'repeat task.wait(0.5) until game:IsLoaded() loadstring(game:HttpGet("' .. hopSt.url .. '"))()'
+    local ok = pcall(qfn, payload)
+    if ok then hopSt.queued = true end
+    return ok
+end
+
+function hopSt.fetchLowestServer()
+    if type(game.JobId) == "string" and game.JobId ~= "" then
+        hopSt.visited[game.JobId] = true
+    end
+    local bestId, bestCount = nil, math.huge
+    local cursor = nil
+    local baseUrl = "https://games.roblox.com/v1/games/" .. tostring(game.PlaceId) .. "/servers/Public?sortOrder=Asc&limit=100"
+    for _ = 1, 3 do
+        local url = cursor and (baseUrl .. "&cursor=" .. http:UrlEncode(cursor)) or baseUrl
+        local body = fetchUrl(url)
+        if not body then break end
+        local okDec, decoded = pcall(http.JSONDecode, http, body)
+        if not (okDec and type(decoded) == "table" and type(decoded.data) == "table") then break end
+        for _, srv in ipairs(decoded.data) do
+            local sid = type(srv) == "table" and srv.id or nil
+            local playing = type(srv) == "table" and tonumber(srv.playing) or nil
+            local maxP = type(srv) == "table" and tonumber(srv.maxPlayers) or nil
+            if type(sid) == "string" and sid ~= "" and sid ~= game.JobId and not hopSt.visited[sid] then
+                if playing and maxP and playing > 0 and playing < maxP and playing < bestCount then
+                    bestId = sid
+                    bestCount = playing
+                    if bestCount <= 1 then return bestId, bestCount end
+                end
+            end
+        end
+        if bestId then return bestId, bestCount end
+        cursor = type(decoded.nextPageCursor) == "string" and decoded.nextPageCursor ~= "" and decoded.nextPageCursor or nil
+        if not cursor then break end
+    end
+    return bestId, bestCount
+end
+
+function hopSt.doHop(reason)
+    if hopSt.hopping or ui.unloaded then return end
+    local now = os.clock()
+    if (now - hopSt.lastAttempt) < 8 then return end
+    hopSt.hopping = true
+    hopSt.lastAttempt = now
+    saveCfg()
+    if cfg.autoExecute then
+        hopSt.armAutoExec()
+    end
+    say("Server hopping (" .. tostring(reason or "manual") .. ")...", true)
+    task.spawn(function()
+        local serverId, pCount = hopSt.fetchLowestServer()
+        if ui.unloaded then
+            hopSt.hopping = false
+            return
+        end
+        local ok, err
+        if serverId then
+            hopSt.visited[serverId] = true
+            say("Joining low-pop server (" .. tostring(pCount) .. " player(s))", true)
+            ok, err = pcall(tpSvc.TeleportToPlaceInstance, tpSvc, game.PlaceId, serverId, lp)
+        else
+            ok, err = pcall(tpSvc.Teleport, tpSvc, game.PlaceId, lp)
+        end
+        if not ok then
+            hopSt.hopping = false
+            hopSt.queued = false
+            say("Server hop failed: " .. tostring(err), false)
+        end
+    end)
+end
+
+function hopSt.syncLoop()
+    if hopSt.loopRunning or not cfg.serverHop or ui.unloaded then return end
+    hopSt.loopRunning = true
+    task.spawn(function()
+        while cfg.serverHop and not ui.unloaded do
+            task.wait(0.5)
+            if cfg.serverHop and not ui.unloaded and not hopSt.hopping and (os.clock() - hopSt.lastAttempt) >= 8 then
+                local myRp = rootOf(lp.Character)
+                if myRp then
+                    local limit = cfg.hopDistance or 80
+                    for _, other in ipairs(plrs:GetPlayers()) do
+                        if other ~= lp then
+                            local otherRp = rootOf(other.Character)
+                            if otherRp then
+                                local d = (otherRp.Position - myRp.Position).Magnitude
+                                if d <= limit then
+                                    hopSt.doHop(other.Name .. " " .. tostring(math.floor(d)) .. " studs")
+                                    break
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        hopSt.loopRunning = false
+    end)
+end
+
+function hopSt.init()
+    table.insert(hopSt.conns, lp.OnTeleport:Connect(function(tpState)
+        if ui.unloaded then return end
+        if cfg.autoExecute and (tpState == Enum.TeleportState.Started or tpState == Enum.TeleportState.InProgress) then
+            hopSt.armAutoExec()
+        end
+    end))
+    table.insert(hopSt.conns, tpSvc.TeleportInitFailed:Connect(function(player)
+        if player ~= lp then return end
+        hopSt.hopping = false
+        hopSt.queued = false
+    end))
+    hopSt.syncLoop()
+end
+
+function hopSt.destroy()
+    for _, c in ipairs(hopSt.conns) do
+        pcall(c.Disconnect, c)
+    end
+    table.clear(hopSt.conns)
+    hopSt.loopRunning = false
+end
+
 fetchRemoteSpots()
 loadSpots()
 cacheGiverPositions()
@@ -3730,6 +3891,7 @@ local function unload()
     ui.unloaded = true
     elevate()
     cfg.killAura = false
+    hopSt.destroy()
     stopAutoQuest(true)
     stopFarm(true)
     syncKillAuraLoop()
@@ -3759,10 +3921,16 @@ do
         false,
         function(on)
             if on then
-                if not startAutoQuest() then
+                if startAutoQuest() then
+                    cfg.autoQuest = true
+                    cfg.autoFarm = false
+                    saveCfg()
+                else
                     ui.autoToggle:SetValue(false, false)
                 end
             else
+                cfg.autoQuest = false
+                saveCfg()
                 stopAutoQuest(false)
             end
         end
@@ -3931,10 +4099,16 @@ do
         false,
         function(on)
             if on then
-                if not startFarm() then
+                if startFarm() then
+                    cfg.autoFarm = true
+                    cfg.autoQuest = false
+                    saveCfg()
+                else
                     ui.farmToggle:SetValue(false, false)
                 end
             else
+                cfg.autoFarm = false
+                saveCfg()
                 stopFarm(false)
             end
         end
@@ -4187,6 +4361,60 @@ do
     end)
 end
 
+do
+    local miscTab = win:CreateTab("Misc", "Server & Teleport")
+
+    local catHop = miscTab:CreateCategory("Server Hop", true, 1)
+
+    catHop:CreateToggle(
+        "Proximity Server Hop",
+        "Hop to a low-player server when another player gets near you",
+        cfg.serverHop,
+        function(on)
+            cfg.serverHop = on
+            saveCfg()
+            if on then
+                hopSt.syncLoop()
+            end
+        end
+    )
+
+    catHop:CreateSlider(
+        "Player Distance",
+        "Hop when another player comes within this distance (studs)",
+        20, 300, cfg.hopDistance, 10,
+        function(v)
+            cfg.hopDistance = v
+            queueSave()
+        end
+    )
+
+    catHop:CreateButton(
+        "Server Hop Now",
+        "Immediately hop to the lowest-population server",
+        "Hop",
+        function()
+            hopSt.lastAttempt = 0
+            hopSt.doHop("manual")
+        end
+    )
+
+    local catExec = miscTab:CreateCategory("Auto Execute", true, 2)
+
+    catExec:CreateToggle(
+        "Auto Execute on Teleport",
+        "Automatically reload blubby after server hops or floor teleports",
+        cfg.autoExecute,
+        function(on)
+            cfg.autoExecute = on
+            saveCfg()
+            if on and not hopSt.getQueueFn() then
+                say("Executor does not support queue_on_teleport", false)
+            end
+        end
+    )
+end
+
 win:CreateSettingsTab("Settings", "Settings", {
     OnThemeSelected = function(themeName)
         uiState.themeName = themeName
@@ -4211,3 +4439,15 @@ end
 
 win:Initialize()
 syncKillAuraLoop()
+hopSt.init()
+
+if cfg.autoQuest or cfg.autoFarm then
+    task.delay(0.5, function()
+        if ui.unloaded then return end
+        if cfg.autoQuest and ui.autoToggle then
+            ui.autoToggle:SetValue(true, true)
+        elseif cfg.autoFarm and ui.farmToggle then
+            ui.farmToggle:SetValue(true, true)
+        end
+    end)
+end
