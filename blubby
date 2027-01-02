@@ -24,6 +24,12 @@ end)
 local okBossFx, bossFx = pcall(function()
     return require(rs:WaitForChild("Modules"):WaitForChild("Shared"):WaitForChild("BossFX"))
 end)
+local okCommons, coreCommons = pcall(function()
+    return require(rs:WaitForChild("Modules"):WaitForChild("Shared"):WaitForChild("CoreCommons"))
+end)
+local craftStartRem = rs:FindFirstChild("CraftingStart")
+local craftEndRem = rs:FindFirstChild("CraftingEnded")
+local claimMatRem = rs:FindFirstChild("ClaimMaterial")
 
 local okEnv, envRes = pcall(function()
     return type(getgenv) == "function" and getgenv() or nil
@@ -521,6 +527,12 @@ local farm = {
 local ka = {
     running = false,
     gen = 0,
+}
+
+local craftSt = {
+    busy = false,
+    lastAction = 0,
+    notifiedKey = nil,
 }
 
 local function updateSpotsLabel()
@@ -2433,6 +2445,190 @@ local function disconnectFarmConns()
     end
 end
 
+local CRAFT_META_KEYS = {
+    CraftType = true,
+    CraftingSkill = true,
+    Quest = true,
+    QuestsComplete = true,
+    Pass = true,
+}
+
+local function getCraftingRecipe(step)
+    if not step then return nil end
+    local recFolder = rs:FindFirstChild("CraftingRecipes")
+    if not recFolder then return nil end
+    if type(step.target) == "string" and step.target ~= "" then
+        local r = recFolder:FindFirstChild(step.target)
+        if r then return r end
+    end
+    if type(step.task) == "string" then
+        local stripped = step.task:match("^[Cc]raft%s+(.+)$")
+        if stripped and stripped ~= "" then
+            local r = recFolder:FindFirstChild(stripped)
+            if r then return r end
+        end
+    end
+    return nil
+end
+
+local function getInvDict()
+    if not (okCommons and type(coreCommons) == "table") then return nil end
+    local pStats = lp:FindFirstChild("PlayerStats")
+    local invVal = pStats and pStats:FindFirstChild("Inventory")
+    if not (invVal and invVal:IsA("StringValue")) then return nil end
+    local okT, tbl = pcall(coreCommons.getTable, lp)
+    local okC, inv = pcall(coreCommons.ConvertInv, invVal.Value)
+    if okC and inv then
+        local okE, dict = pcall(coreCommons.ExplodeToDict, ",", inv, "|")
+        if okE and type(dict) == "table" then return dict end
+    end
+    return okT and type(tbl) == "table" and tbl or nil
+end
+
+local function getInvItemCount(invDict, itemName)
+    if type(invDict) ~= "table" or type(itemName) ~= "string" then return 0 end
+    if okCommons and type(coreCommons) == "table" and type(coreCommons.getInvCount) == "function" then
+        local ok, n = pcall(coreCommons.getInvCount, invDict, itemName)
+        if ok and type(n) == "number" then return n end
+    end
+    return tonumber(invDict[itemName]) or 0
+end
+
+local function findSmithingStation(myPos)
+    local bestId, bestPos, bestDist = nil, nil, math.huge
+    local function scan(folder)
+        if not folder then return end
+        for _, ch in ipairs(folder:GetChildren()) do
+            if ch.Name == "Smithing" then
+                local idVal = ch:FindFirstChild("Id")
+                local prox = ch:FindFirstChild("ProxBase")
+                if idVal and idVal:IsA("NumberValue") and prox and prox:IsA("BasePart") then
+                    local d = (prox.Position - myPos).Magnitude
+                    if d < bestDist then
+                        bestId, bestPos, bestDist = idVal.Value, prox.Position, d
+                    end
+                end
+            end
+        end
+    end
+    scan(workspace:FindFirstChild("Interactions"))
+    if not bestPos then scan(rs:FindFirstChild("Interactions")) end
+    return bestId, bestPos
+end
+
+local function findMaterialNode(matName, myPos)
+    local folder = workspace:FindFirstChild("Materials")
+    if not (folder and type(matName) == "string" and matName ~= "") then return nil, nil end
+    local wantLow = matName:lower()
+    local bestNode, bestPos, bestDist = nil, nil, math.huge
+    for _, inst in ipairs(folder:GetChildren()) do
+        if inst.Name:lower() == wantLow then
+            local owner = inst:FindFirstChild("Owner")
+            local core = inst:FindFirstChild("Core")
+            local idVal = inst:FindFirstChild("Id")
+            local cPart = inst:FindFirstChild("C")
+            if owner and owner:IsA("StringValue") and owner.Value == ""
+                and core and core:IsA("BasePart") and core.Transparency ~= 1
+                and idVal and idVal:IsA("ValueBase")
+                and cPart and cPart:IsA("BasePart")
+            then
+                local d = (cPart.Position - myPos).Magnitude
+                if d < bestDist then
+                    bestNode, bestPos, bestDist = inst, cPart.Position, d
+                end
+            end
+        end
+    end
+    return bestNode, bestPos
+end
+
+local function resolveCraftAction(recipe, invDict, myPos, depth)
+    if not recipe then return "SKIP", "missing recipe" end
+    local craftTypeVal = recipe:FindFirstChild("CraftType")
+    local craftType = craftTypeVal and craftTypeVal:IsA("StringValue") and craftTypeVal.Value or "Smithing"
+    if craftType == "Smeltering" then
+        return "SKIP", "smeltering unsupported"
+    end
+    local reqSkill = recipe:FindFirstChild("CraftingSkill")
+    if reqSkill and reqSkill:IsA("ValueBase") then
+        local pStats = lp:FindFirstChild("PlayerStats")
+        local pSkill = pStats and pStats:FindFirstChild(craftType .. "Skill")
+        if pSkill and pSkill:IsA("ValueBase") and (tonumber(pSkill.Value) or 0) < (tonumber(reqSkill.Value) or 0) then
+            return "SKIP", craftType .. "Skill < " .. tostring(reqSkill.Value)
+        end
+    end
+
+    local recFolder = rs:FindFirstChild("CraftingRecipes")
+    for _, ch in ipairs(recipe:GetChildren()) do
+        if not CRAFT_META_KEYS[ch.Name] and ch:IsA("ValueBase") then
+            local need = tonumber(ch.Value) or 0
+            if need > 0 then
+                local have = getInvItemCount(invDict, ch.Name)
+                if have < need then
+                    local node, nodePos = findMaterialNode(ch.Name, myPos)
+                    if node and nodePos then
+                        return "GATHER", node, nodePos, ch.Name
+                    end
+                    if (depth or 0) < 2 and recFolder then
+                        local subRec = recFolder:FindFirstChild(ch.Name)
+                        if subRec then
+                            local subAct, a, b, c = resolveCraftAction(subRec, invDict, myPos, (depth or 0) + 1)
+                            if subAct ~= "SKIP" then
+                                return subAct, a, b, c
+                            end
+                        end
+                    end
+                    return "SKIP", "missing " .. ch.Name
+                end
+            end
+        end
+    end
+    return "CRAFT", recipe, craftType
+end
+
+local function executeGather(node)
+    if craftSt.busy or not node then return end
+    if not claimMatRem then claimMatRem = rs:FindFirstChild("ClaimMaterial") end
+    local idVal = node:FindFirstChild("Id")
+    if not (claimMatRem and idVal) then return end
+    craftSt.busy = true
+    craftSt.lastAction = os.clock()
+    task.spawn(function()
+        pcall(claimMatRem.InvokeServer, claimMatRem, idVal.Value)
+        task.wait(0.8)
+        craftSt.lastAction = os.clock()
+        craftSt.busy = false
+    end)
+end
+
+local function executeCraft(recipe, craftType, stationId)
+    if craftSt.busy or not (recipe and stationId) then return end
+    if not craftStartRem then craftStartRem = rs:FindFirstChild("CraftingStart") end
+    if not craftEndRem then craftEndRem = rs:FindFirstChild("CraftingEnded") end
+    if not (craftStartRem and craftEndRem) then return end
+    craftSt.busy = true
+    craftSt.lastAction = os.clock()
+    task.spawn(function()
+        local okStart, started = pcall(craftStartRem.InvokeServer, craftStartRem, recipe.Name, stationId)
+        if okStart and started then
+            task.wait(0.25)
+            local skillKey = tostring(craftType or "Smithing") .. "Skill"
+            pcall(craftEndRem.InvokeServer, craftEndRem, skillKey, recipe.Name, true, stationId)
+            task.wait(0.1)
+            pcall(craftEndRem.InvokeServer, craftEndRem, skillKey, recipe.Name, nil, stationId)
+            _G.CraftingVictory = true
+            local cg = pgui:FindFirstChild("CraftingGame")
+            if cg then pcall(function() cg:Destroy() end) end
+            local ch = lp.Character
+            local rp = ch and ch:FindFirstChild("HumanoidRootPart")
+            if rp and rp.Anchored then rp.Anchored = false end
+        end
+        task.wait(0.5)
+        craftSt.lastAction = os.clock()
+        craftSt.busy = false
+    end)
+end
+
 local function kaShouldRun()
     return (not ui.unloaded) and (cfg.killAura or farm.running or st.alive)
 end
@@ -2477,7 +2673,7 @@ local function kaGetTargets()
             return list
         elseif st.alive then
             local step = curStep()
-            if not (step and step.kind == "Kill") then return list end
+            if not (step and step.kind == "Kill") or getCraftingRecipe(step) then return list end
             if not cfg.kaMultiTarget then
                 if st.mob and mobAlive(st.mob) then
                     local rp = rootOf(st.mob)
@@ -2931,6 +3127,8 @@ local function stopAutoQuest(silent)
     end
     st.mob = nil
     st.doorBusy = false
+    craftSt.busy = false
+    craftSt.notifiedKey = nil
     st.travelTargetId = nil; st.cachedGiverPos = nil; st.lastGiverScan = 0
     syncKillAuraLoop()
     updateStatusLabel()
@@ -3192,6 +3390,45 @@ local function startAutoQuest()
             end
             if pos then
                 flyTo(myRp, pos + Vector3.new(0, 1.5, 0), pos, dt)
+            end
+            return
+        end
+
+        local craftRecipe = getCraftingRecipe(step)
+        if craftRecipe then
+            if craftSt.busy then return end
+            local invDict = getInvDict()
+            local act, a, b, c = resolveCraftAction(craftRecipe, invDict, myRp.Position, 0)
+            if act == "GATHER" and a and b then
+                local d = flyTo(myRp, b + Vector3.new(0, 2, 0), b, dt)
+                if d <= 8 and (now - craftSt.lastAction) >= 1.0 then
+                    executeGather(a)
+                end
+            elseif act == "CRAFT" and a then
+                local stationId, stationPos = findSmithingStation(myRp.Position)
+                if stationId and stationPos then
+                    local d = flyTo(myRp, stationPos + Vector3.new(0, 1.5, 0), stationPos, dt)
+                    if d <= 10 and (now - craftSt.lastAction) >= 1.5 then
+                        executeCraft(a, b, stationId)
+                    end
+                else
+                    local qid = q.key ~= "" and q.key or activeId
+                    if not cfg.questId and qid then
+                        st.skipped[qid] = true
+                        say("Skipping craft quest (no Smithing station)", false)
+                        cancelQuest(now)
+                    end
+                end
+            else
+                local qid = q.key ~= "" and q.key or activeId
+                if not cfg.questId and qid then
+                    st.skipped[qid] = true
+                    say("Skipping craft quest (" .. tostring(a or "missing materials") .. ")", false)
+                    cancelQuest(now)
+                elseif craftSt.notifiedKey ~= (tostring(qid) .. tostring(a)) then
+                    craftSt.notifiedKey = tostring(qid) .. tostring(a)
+                    say("Cannot craft (" .. tostring(a or "missing materials") .. ")", false)
+                end
             end
             return
         end
